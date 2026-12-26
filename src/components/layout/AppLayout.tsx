@@ -21,6 +21,7 @@ import {
   PhoneCall,
   Shield,
   Activity,
+  Globe,
   Loader2,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
@@ -196,6 +197,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           },
           { id: 'calls', label: 'Call Records', icon: PhoneCall },
           { id: 'reports', label: 'Reports & Analytics', icon: BarChart3 },
+          { id: 'analytics', label: 'Visitor Analytics', icon: Globe },
           { id: 'monitoring', label: 'Activity Monitoring', icon: Activity },
           { id: 'audit', label: 'Audit Log Activity', icon: Shield },
           { id: 'settings', label: 'Settings & RBAC Matrix', icon: Settings },

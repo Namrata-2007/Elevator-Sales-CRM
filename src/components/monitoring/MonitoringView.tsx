@@ -27,6 +27,7 @@ import {
 import { api, formatDate, formatDateTime, formatDuration } from '../../lib/api.ts';
 import { UserSession, UserActivityLog, MonitoringSummary, SecurityEvent } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
+import { ConfirmModal } from '../common/ConfirmModal.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
 
@@ -48,6 +49,8 @@ export const MonitoringView: React.FC = () => {
   });
 
   const [sessions, setSessions] = useState<UserSession[]>([]);
+  const [revokeTarget, setRevokeTarget] = useState<{ id: number; name: string } | null>(null);
+  const [revokingSession, setRevokingSession] = useState(false);
   const [activities, setActivities] = useState<UserActivityLog[]>([]);
   const [securityEventsList, setSecurityEventsList] = useState<SecurityEvent[]>([]);
   const [loading, setLoading] = useState(true);
@@ -103,16 +106,22 @@ export const MonitoringView: React.FC = () => {
     loadAllMonitoringData();
   };
 
-  const handleRevokeSession = async (sessId: number, targetName: string) => {
-    if (!confirm(`Are you sure you want to revoke the active session for ${targetName}?`)) {
-      return;
-    }
+  const handleRevokeSession = (sessId: number, targetName: string) => {
+    setRevokeTarget({ id: sessId, name: targetName });
+  };
+
+  const confirmRevokeSession = async () => {
+    if (!revokeTarget || revokingSession) return;
+    setRevokingSession(true);
     try {
-      await api.revokeSession(sessId);
-      showToast(`Active session for ${targetName} was revoked successfully`, 'success');
+      await api.revokeSession(revokeTarget.id);
+      showToast(`Active session for ${revokeTarget.name} was revoked successfully`, 'success');
+      setRevokeTarget(null);
       loadAllMonitoringData();
     } catch (err: any) {
       showToast(err.message || 'Failed to revoke session', 'error');
+    } finally {
+      setRevokingSession(false);
     }
   };
 
@@ -727,6 +736,22 @@ export const MonitoringView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={revokeTarget !== null}
+        title="Revoke Active Session"
+        message={
+          revokeTarget
+            ? `Are you sure you want to revoke the active session for ${revokeTarget.name}? They will be signed out immediately.`
+            : ''
+        }
+        confirmLabel="Revoke Session"
+        loading={revokingSession}
+        onConfirm={confirmRevokeSession}
+        onCancel={() => {
+          if (!revokingSession) setRevokeTarget(null);
+        }}
+      />
     </div>
   );
 };

@@ -14,6 +14,7 @@ export interface User {
   name: string;
   email: string;
   role: UserRole;
+  designation?: string | null;
   phone?: string | null;
   department?: string | null;
   region?: string | null;
@@ -460,4 +461,172 @@ export interface MonitoringSummary {
   totalActiveUsageMinutesToday: number;
   failedLoginAttempts: number;
   suspiciousAccessAttempts: number;
+}
+
+export interface WebsiteVisitor {
+  id: number;
+  visitorId: string;
+  userId?: number | null;
+  userName?: string | null;
+  email?: string | null;
+  userRole?: UserRole | null;
+  visitorType: 'Guest' | 'Registered User';
+  firstVisitAt: string;
+  lastVisitAt: string;
+  totalVisits: number;
+  browserName: string;
+  operatingSystem: string;
+  deviceType: 'Desktop' | 'Mobile' | 'Tablet';
+  lastSessionId?: string | null;
+  referralSource?: string | null;
+  isOnline: boolean;
+  lastHeartbeatAt: string;
+  totalSessions?: number;
+  totalPageViews?: number;
+  totalDurationSeconds?: number;
+}
+
+export interface VisitorSessionRecord {
+  id: number;
+  sessionId: string;
+  visitorId: string;
+  userId?: number | null;
+  startedAt: string;
+  lastActivityAt: string;
+  endedAt?: string | null;
+  durationSeconds: number;
+  activeSeconds: number;
+  status: string;
+  endReason?: string | null;
+  browserName: string;
+  operatingSystem: string;
+  deviceType: string;
+  referralSource?: string | null;
+  landingPage?: string | null;
+  ipAddress?: string | null;
+  pageViewsCount: number;
+}
+
+export interface PageVisitRecord {
+  id: number;
+  visitorId: string;
+  sessionId: string;
+  userId?: number | null;
+  userName?: string | null;
+  email?: string | null;
+  pageName: string;
+  pageUrl: string;
+  visitedAt: string;
+  exitedAt?: string | null;
+  timeSpentSeconds: number;
+  referrerUrl?: string | null;
+}
+
+export interface LoginHistoryRecord {
+  id: number;
+  userId?: number | null;
+  visitorId?: string | null;
+  userName: string;
+  email: string;
+  sessionId?: string | null;
+  loginAt: string;
+  logoutAt?: string | null;
+  sessionDurationSeconds: number;
+  loginStatus: 'Active' | 'Logged Out' | 'Expired' | 'Revoked' | 'Failed';
+  authProvider: string;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  failureReason?: string | null;
+}
+
+export interface AnalyticsActivityRecord {
+  id: number;
+  userId: number;
+  visitorId?: string | null;
+  sessionId?: string | null;
+  eventType: string;
+  moduleName: string;
+  pagePath: string;
+  actionName: string;
+  recordType?: string | null;
+  recordId?: string | null;
+  eventTimestamp: string;
+  result: string;
+  metadata?: string | null;
+  userName?: string | null;
+  email?: string | null;
+  userRole?: string | null;
+}
+
+export interface TrafficBucket {
+  label: string;
+  visitors: number;
+  sessions: number;
+  pageViews: number;
+}
+
+export interface AnalyticsOverview {
+  kpis: {
+    totalVisitors: number;
+    registeredVisitors: number;
+    totalRegisteredUsers: number;
+    guestVisitors: number;
+    onlineVisitors: number;
+    onlineUsers: number;
+    activeUsersToday: number;
+    totalSessions: number;
+    activeSessionsNow: number;
+    avgSessionDurationSeconds: number;
+    totalPageViews: number;
+    avgTimeOnPageSeconds: number;
+    totalLogins: number;
+    failedLogins: number;
+  };
+  mostVisitedPages: {
+    pageName: string;
+    pageUrl: string;
+    views: number;
+    uniqueVisitors: number;
+    avgTimeSpentSeconds: number;
+  }[];
+  dailyTraffic: TrafficBucket[];
+  weeklyTraffic: TrafficBucket[];
+  monthlyTraffic: TrafficBucket[];
+  deviceBreakdown: { name: string; value: number }[];
+  browserBreakdown: { name: string; value: number }[];
+  osBreakdown: { name: string; value: number }[];
+  referralBreakdown: { name: string; value: number }[];
+  onlineList: {
+    visitorId: string;
+    visitorType: string;
+    userId?: number | null;
+    userName?: string | null;
+    email?: string | null;
+    role?: string | null;
+    deviceType: string;
+    browserName: string;
+    operatingSystem: string;
+    lastHeartbeatAt: string;
+    lastSessionId?: string | null;
+  }[];
+  recentActivities: {
+    id: number;
+    eventType: string;
+    moduleName: string;
+    actionName: string;
+    recordType?: string | null;
+    recordId?: string | null;
+    result: string;
+    eventTimestamp: string;
+    userName?: string | null;
+    userRole?: string | null;
+  }[];
+}
+
+export interface VisitorDetailResponse {
+  visitor: WebsiteVisitor;
+  sessions: VisitorSessionRecord[];
+  pageViews: PageVisitRecord[];
+  loginHistory: LoginHistoryRecord[];
+  activities: AnalyticsActivityRecord[];
 }

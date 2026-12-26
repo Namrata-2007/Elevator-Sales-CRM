@@ -8,6 +8,7 @@ import {
   clearAuthSession,
 } from '../lib/api.ts';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
+import { sendTrackingHeartbeat } from '../lib/visitorTracker.ts';
 import {
   signInWithPopup,
   signInWithEmailAndPassword,
@@ -76,6 +77,15 @@ interface AuthContextType {
   sessionExpiredMessage: string | null;
   clearSessionMessage: () => void;
   login: (email: string, password: string, rememberMe?: boolean) => Promise<{ redirectTab: string }>;
+  register: (payload: {
+    name: string;
+    email: string;
+    phone: string;
+    password: string;
+    confirmPassword: string;
+    designation?: string;
+    rememberMe?: boolean;
+  }) => Promise<{ redirectTab: string; message?: string; user: User }>;
   loginWithGoogle: (rememberMe?: boolean) => Promise<void>;
   switchRole: (role: UserRole) => Promise<void>;
   logout: (reason?: string) => Promise<void>;
@@ -319,6 +329,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setUser(res.user);
           setAuthError(null);
         }
+        sendTrackingHeartbeat().catch(() => {});
         return { redirectTab: res.redirectTab || 'dashboard' };
       } catch (backendErr: any) {
         const backendMsg = String(backendErr?.message || '');
@@ -364,11 +375,69 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     } catch (error: any) {
       const formatted = formatAuthError(error);
-      console.error('Authentication error:', error);
+      const lower = formatted.toLowerCase();
+      const isExpectedUserError =
+        lower.includes('invalid email') ||
+        lower.includes('please enter') ||
+        lower.includes('locked') ||
+        lower.includes('deactivated') ||
+        lower.includes('not configured') ||
+        lower.includes('wrong-password') ||
+        lower.includes('invalid-credential');
+      if (isExpectedUserError) {
+        console.warn('Sign-in attempt rejected:', formatted);
+      } else {
+        console.error('Authentication error:', error);
+      }
       if (isMountedRef.current) {
         setAuthError(formatted);
       }
       throw new Error(formatted);
+    } finally {
+      isManualAuthInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsAuthenticating(false);
+      }
+    }
+  };
+
+  const register = async (payload: {
+    name: string;
+    email: string;
+    phone: string;
+    password: string;
+    confirmPassword: string;
+    designation?: string;
+    rememberMe?: boolean;
+  }): Promise<{ redirectTab: string; message?: string; user: User }> => {
+    isManualAuthInFlightRef.current = true;
+    setIsAuthenticating(true);
+    setAuthError(null);
+    setSessionExpiredMessage(null);
+    const rememberMe = payload.rememberMe !== false;
+
+    try {
+      const res = await api.register({ ...payload, rememberMe });
+      persistAuthSession(res.token, res.sessionId, rememberMe);
+      if (isMountedRef.current) {
+        setToken(res.token);
+        setSessionId(res.sessionId);
+        setUser(res.user);
+        setAuthError(null);
+      }
+      sendTrackingHeartbeat().catch(() => {});
+      return {
+        redirectTab: res.redirectTab || 'dashboard',
+        message: res.message,
+        user: res.user,
+      };
+    } catch (error: any) {
+      const message = error?.message || 'Unable to create your account. Please try again.';
+      console.warn('Registration rejected:', message);
+      if (isMountedRef.current) {
+        setAuthError(message);
+      }
+      throw new Error(message);
     } finally {
       isManualAuthInFlightRef.current = false;
       if (isMountedRef.current) {
@@ -398,6 +467,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(res.user);
         setAuthError(null);
       }
+      sendTrackingHeartbeat().catch(() => {});
     } catch (error: any) {
       const formatted = formatAuthError(error);
       console.error('Google sign-in error:', error);
@@ -464,6 +534,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         sessionExpiredMessage,
         clearSessionMessage,
         login,
+        register,
         loginWithGoogle,
         switchRole,
         logout,

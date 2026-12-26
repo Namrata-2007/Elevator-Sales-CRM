@@ -16,7 +16,14 @@ import {
   UserActivityLog,
   SecurityEvent,
   MonitoringSummary,
+  AnalyticsOverview,
+  WebsiteVisitor,
+  VisitorDetailResponse,
+  LoginHistoryRecord,
+  PageVisitRecord,
+  AnalyticsActivityRecord,
 } from '../types/crm.ts';
+import { getVisitorIdHint, getVisitorSessionIdHint } from './visitorTracker.ts';
 
 const TOKEN_KEY = 'elevator_crm_token';
 const SESSION_KEY = 'elevator_crm_session_id';
@@ -117,6 +124,10 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   } else if (token) {
     headers.set('x-session-id', token);
   }
+  const vid = getVisitorIdHint();
+  const vsid = getVisitorSessionIdHint();
+  if (vid) headers.set('x-visitor-id', vid);
+  if (vsid) headers.set('x-visitor-session-id', vsid);
 
   let res: Response;
   try {
@@ -155,6 +166,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  register: (data: {
+    name: string;
+    email: string;
+    phone: string;
+    password: string;
+    confirmPassword: string;
+    designation?: string;
+    rememberMe?: boolean;
+  }) =>
+    request<{ user: User; token: string; sessionId: string; redirectTab: string; message?: string }>(
+      '/auth/register',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
   logout: (reason: string = 'User Logout') =>
     request<{ success: boolean }>('/auth/logout', {
       method: 'POST',
@@ -358,6 +385,36 @@ export const api = {
   // Reports
   getReports: () => request<ReportData>('/reports'),
   exportCsvUrl: (type: string) => `/api/reports/export?type=${type}`,
+  downloadReportCsv: async (type: 'leads' | 'quotations' | 'enquiries') => {
+    const token = getStoredToken();
+    const sessId = getStoredSessionId();
+    const headers = new Headers();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    if (sessId) headers.set('x-session-id', sessId);
+    const vid = getVisitorIdHint();
+    if (vid) headers.set('x-visitor-id', vid);
+    const res = await fetch(`/api/reports/export?type=${encodeURIComponent(type)}`, { headers });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      let msg = 'Failed to export CSV report.';
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed?.error) msg = parsed.error;
+      } catch {
+        if (text) msg = text.slice(0, 140);
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${type}_report.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
 
   // Settings
   getSettings: () => request<CompanySettings>('/settings'),
@@ -382,4 +439,44 @@ export const api = {
       method: 'POST',
     }),
   getSecurityEvents: () => request<SecurityEvent[]>('/monitoring/security-events'),
+
+  // Admin Website Visitor Tracking & Analytics
+  getAnalyticsOverview: (params: Record<string, string> = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request<AnalyticsOverview>(`/analytics/overview${q ? `?${q}` : ''}`);
+  },
+  getAnalyticsVisitors: (params: Record<string, string> = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request<WebsiteVisitor[]>(`/analytics/visitors${q ? `?${q}` : ''}`);
+  },
+  getAnalyticsVisitorDetail: (visitorId: string) =>
+    request<VisitorDetailResponse>(`/analytics/visitors/${encodeURIComponent(visitorId)}`),
+  getAnalyticsLoginHistory: (params: Record<string, string> = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request<LoginHistoryRecord[]>(`/analytics/login-history${q ? `?${q}` : ''}`);
+  },
+  getAnalyticsPageViews: (params: Record<string, string> = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request<PageVisitRecord[]>(`/analytics/page-views${q ? `?${q}` : ''}`);
+  },
+  getAnalyticsActivities: (params: Record<string, string> = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request<AnalyticsActivityRecord[]>(`/analytics/activities${q ? `?${q}` : ''}`);
+  },
+  downloadAnalyticsCsv: async (type: 'visitors' | 'login-history' | 'page-views' | 'activities') => {
+    const token = getStoredToken();
+    const headers = new Headers();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const res = await fetch(`/api/analytics/export?type=${encodeURIComponent(type)}`, { headers });
+    if (!res.ok) throw new Error('Failed to export analytics CSV');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${type}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
 };

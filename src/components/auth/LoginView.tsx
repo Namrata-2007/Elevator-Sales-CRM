@@ -27,7 +27,12 @@ const REGISTERED_ACCOUNTS = [
   { role: 'Managing Director', email: 'sanjay.director@apexelevators.com' },
 ];
 
-export const LoginView: React.FC = () => {
+interface LoginViewProps {
+  onOpenSignup?: () => void;
+  initialEmail?: string;
+}
+
+export const LoginView: React.FC<LoginViewProps> = ({ onOpenSignup, initialEmail = '' }) => {
   const {
     login,
     loginWithGoogle,
@@ -39,7 +44,7 @@ export const LoginView: React.FC = () => {
   } = useAuth();
   const { showToast } = useToast();
 
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(initialEmail);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
@@ -51,7 +56,9 @@ export const LoginView: React.FC = () => {
   const [forgotModalOpen, setForgotModalOpen] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');
   const [verificationCode, setVerificationCode] = useState('');
+  const [devVerificationCode, setDevVerificationCode] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
   const [forgotStep, setForgotStep] = useState<1 | 2>(1);
   const [forgotLoading, setForgotLoading] = useState(false);
   const [forgotError, setForgotError] = useState<string | null>(null);
@@ -126,10 +133,19 @@ export const LoginView: React.FC = () => {
     try {
       const res = await api.forgotPassword(forgotEmail.trim());
       if (res.verificationCode) {
+        setDevVerificationCode(res.verificationCode);
         setVerificationCode(res.verificationCode);
+      } else {
+        setDevVerificationCode(null);
+        setVerificationCode('');
       }
       setForgotStep(2);
-      showToast('Verification PIN generated for password reset.', 'success');
+      showToast(
+        res.verificationCode
+          ? 'Verification PIN generated for password reset.'
+          : res.message || 'If an account matches that email, a reset PIN was sent.',
+        'success'
+      );
     } catch (err: any) {
       setForgotError(err?.message || 'Failed to initiate password reset.');
     } finally {
@@ -167,7 +183,9 @@ export const LoginView: React.FC = () => {
         setForgotStep(1);
         setForgotSuccess(null);
         setNewPassword('');
+        setShowNewPassword(false);
         setVerificationCode('');
+        setDevVerificationCode(null);
       }, 1800);
     } catch (err: any) {
       setForgotError(err?.message || 'Password reset failed.');
@@ -218,9 +236,28 @@ export const LoginView: React.FC = () => {
                 className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-xs text-rose-900"
               >
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <div className="flex-1 space-y-0.5">
+                <div className="flex-1 space-y-1.5">
                   <div className="font-semibold text-rose-950">Sign-in failed</div>
                   <div className="text-rose-800 leading-relaxed break-words">{displayedError}</div>
+                  {(displayedError.toLowerCase().includes('invalid email') ||
+                    displayedError.toLowerCase().includes('password') ||
+                    displayedError.toLowerCase().includes('locked')) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotEmail(email.trim());
+                        setForgotError(null);
+                        setForgotSuccess(null);
+                        setForgotStep(1);
+                        setDevVerificationCode(null);
+                        setVerificationCode('');
+                        setForgotModalOpen(true);
+                      }}
+                      className="text-xs font-semibold text-rose-950 underline hover:text-blue-700 cursor-pointer"
+                    >
+                      Forgot your password? Reset it now
+                    </button>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -381,6 +418,23 @@ export const LoginView: React.FC = () => {
               <span>{googleLoading ? 'Connecting to Google...' : 'Sign in with Google Workspace'}</span>
             </button>
 
+            {onOpenSignup && (
+              <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-100 flex items-center justify-between gap-3">
+                <div className="text-xs text-slate-700">
+                  <span className="font-semibold text-slate-900 block">New to Elevator Sales CRM?</span>
+                  <span className="text-[11px] text-slate-600">Register a standard team or client account.</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenSignup}
+                  disabled={isBusy}
+                  className="shrink-0 px-3.5 py-2 rounded-xl bg-white border border-blue-200 text-blue-700 hover:bg-blue-600 hover:text-white hover:border-blue-600 font-semibold text-xs transition-colors cursor-pointer"
+                >
+                  Create an Account
+                </button>
+              </div>
+            )}
+
             {/* Directory of Registered Role Emails (No hardcoded passwords) */}
             <div className="pt-2 border-t border-slate-100">
               <div className="flex items-center justify-between mb-2">
@@ -406,6 +460,9 @@ export const LoginView: React.FC = () => {
                   </button>
                 ))}
               </div>
+              <p className="text-[11px] text-slate-500 mt-2">
+                Don&apos;t remember your password? Select your email and click <strong className="font-semibold text-slate-700">Forgot Password?</strong> to set a new one.
+              </p>
             </div>
           </div>
 
@@ -489,9 +546,15 @@ export const LoginView: React.FC = () => {
               </form>
             ) : (
               <form onSubmit={handleConfirmReset} className="space-y-3.5 text-xs">
-                <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900">
-                  Development verification PIN: <strong className="font-mono">{verificationCode}</strong>
-                </div>
+                {devVerificationCode ? (
+                  <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900">
+                    Preview verification PIN: <strong className="font-mono">{devVerificationCode}</strong>
+                  </div>
+                ) : (
+                  <p className="text-slate-600">
+                    Enter the 6-digit verification PIN sent to your email address.
+                  </p>
+                )}
                 <div>
                   <label htmlFor="reset-pin" className="block font-semibold text-slate-700 mb-1">
                     Verification PIN
@@ -510,16 +573,26 @@ export const LoginView: React.FC = () => {
                   <label htmlFor="reset-new-password" className="block font-semibold text-slate-700 mb-1">
                     New Password
                   </label>
-                  <input
-                    id="reset-new-password"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Minimum 6 characters"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
+                  <div className="relative">
+                    <input
+                      id="reset-new-password"
+                      type={showNewPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Minimum 6 characters"
+                      className="w-full pl-3 pr-10 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                      aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                    >
+                      {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
                 <div className="flex justify-end gap-2 pt-2">
                   <button

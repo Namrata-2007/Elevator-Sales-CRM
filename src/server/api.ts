@@ -1,4 +1,6 @@
 import express, { Request, Response } from 'express';
+import crypto from 'crypto';
+import { z } from 'zod';
 import { db } from '../db/index.ts';
 import {
   users,
@@ -29,9 +31,122 @@ import {
 } from '../middleware/auth.ts';
 import { verifyPassword, hashPassword, generateSessionId } from '../lib/auth-security.ts';
 import { UserRole } from '../types/crm.ts';
+import { analyticsRouter } from './analytics-api.ts';
+import {
+  expireStaleSessions,
+  recordLoginHistory,
+  recordLogoutHistory,
+  sanitizeVisitorId,
+  trackCrmAction,
+} from './tracking.ts';
 
 export const apiRouter = express.Router();
 apiRouter.use(express.json());
+apiRouter.use(analyticsRouter);
+
+// Automatic server-side activity logger for CRM record mutations & report generation
+apiRouter.use((req: AuthRequest, res: Response, next) => {
+  const method = req.method;
+  const p = req.path || '';
+  const isMutation = ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method);
+  const isReportRead = method === 'GET' && (p === '/reports' || p === '/reports/export');
+
+  if (!isMutation && !isReportRead) return next();
+  if (p.startsWith('/auth/') || p.startsWith('/tracking/') || p.startsWith('/analytics/') || p.startsWith('/monitoring/')) {
+    return next();
+  }
+
+  let capturedRecordId: string | null = null;
+  const originalJson = res.json.bind(res);
+  res.json = ((body: any) => {
+    if (body && typeof body === 'object' && body.id !== undefined) {
+      capturedRecordId = String(body.id);
+    }
+    return originalJson(body);
+  }) as any;
+
+  res.on('finish', () => {
+    if (!req.user || res.statusCode < 200 || res.statusCode >= 400) return;
+    const segments = p.split('/').filter(Boolean);
+    const resource = segments[0] || '';
+    const pathId = segments[1] && /^\d+$/.test(segments[1]) ? segments[1] : null;
+    const subAction = segments[2] || '';
+    const recordId = pathId || capturedRecordId;
+
+    const moduleMap: Record<string, { module: string; recordType: string }> = {
+      leads: { module: 'Leads', recordType: 'Lead' },
+      'site-visits': { module: 'Site Visits', recordType: 'Visit' },
+      enquiries: { module: 'Enquiries', recordType: 'Enquiry' },
+      quotations: { module: 'Quotations', recordType: 'Quotation' },
+      'follow-ups': { module: 'Follow-ups', recordType: 'Follow-up' },
+      calls: { module: 'Calls', recordType: 'Call' },
+      users: { module: 'Users', recordType: 'User' },
+      settings: { module: 'Settings', recordType: 'Settings' },
+      permissions: { module: 'Settings', recordType: 'Permissions' },
+      reports: { module: 'Reports', recordType: 'Report' },
+    };
+
+    const meta = moduleMap[resource];
+    if (!meta) return;
+
+    let eventType = 'Update';
+    let actionName = `${method} ${p}`;
+    if (isReportRead) {
+      eventType = p.includes('export') ? 'Export' : 'Report';
+      actionName = p.includes('export')
+        ? `Exported ${String(req.query.type || 'leads')} CSV report`
+        : 'Generated analytics report';
+    } else if (method === 'POST') {
+      eventType = subAction ? 'Update' : 'Create';
+      actionName = subAction
+        ? `${subAction.replace(/-/g, ' ')} on ${meta.recordType}${recordId ? ` #${recordId}` : ''}`
+        : `Created ${meta.recordType}${recordId ? ` #${recordId}` : ''}`;
+    } else if (method === 'PATCH' || method === 'PUT') {
+      eventType = 'Update';
+      actionName = `Updated ${meta.recordType}${recordId ? ` #${recordId}` : ''}`;
+    } else if (method === 'DELETE') {
+      eventType = 'Delete';
+      actionName = `Deleted ${meta.recordType}${recordId ? ` #${recordId}` : ''}`;
+    }
+
+    const visitorId = sanitizeVisitorId(req.headers['x-visitor-id'] as string);
+    trackCrmAction({
+      userId: req.user.id,
+      sessionId: req.sessionId,
+      visitorId,
+      eventType,
+      moduleName: meta.module,
+      pagePath: p,
+      actionName,
+      recordType: meta.recordType,
+      recordId,
+      result: 'Success',
+      metadata: isReportRead ? { type: req.query.type || 'overview' } : { method, path: p },
+    }).catch(() => {});
+  });
+
+  next();
+});
+
+// Never expose password hashes in API responses
+function sanitizeUser<T extends { passwordHash?: string | null }>(user: T): Omit<T, 'passwordHash'> {
+  const { passwordHash: _omittedHash, ...safeUser } = user;
+  return safeUser;
+}
+
+// Short-lived in-memory store for password reset verification codes (hashed, single-use, 10-min TTL)
+const resetCodeStore = new Map<string, { codeHash: string; expiresAt: number; attempts: number }>();
+
+function hashResetCode(code: string): string {
+  return crypto.createHash('sha256').update(code).digest('hex');
+}
+
+function verifyResetCode(input: string, storedHash: string): boolean {
+  const inputBuf = Buffer.from(hashResetCode(input), 'hex');
+  const storedBuf = Buffer.from(storedHash, 'hex');
+  if (inputBuf.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(inputBuf, storedBuf);
+}
 
 // Helper for generating zero-padded sequence codes safely
 async function generateCode(prefix: string, table: string, column: string): Promise<string> {
@@ -71,6 +186,208 @@ apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) =
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Failed to fetch current user' });
+  }
+});
+
+const PUBLIC_SIGNUP_DESIGNATIONS: Record<string, { role: 'executive' | 'customer'; department: string }> = {
+  'Sales Executive': { role: 'executive', department: 'Field Sales' },
+  'Field Sales Representative': { role: 'executive', department: 'Field Sales' },
+  'Business Development Executive': { role: 'executive', department: 'Business Development' },
+  'Builder / Client / Customer': { role: 'customer', department: 'Client Portal' },
+};
+
+const registerSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(2, 'Full name must be at least 2 characters.')
+      .max(100, 'Full name cannot exceed 100 characters.'),
+    email: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .email('Please enter a valid email address.')
+      .max(160, 'Email address is too long.'),
+    phone: z
+      .string()
+      .trim()
+      .refine((val) => {
+        const digits = val.replace(/\D/g, '');
+        return digits.length >= 7 && digits.length <= 15;
+      }, 'Please enter a valid phone number (7 to 15 digits).'),
+    designation: z.string().trim().max(80).optional(),
+    password: z
+      .string()
+      .min(8, 'Password must be at least 8 characters long.')
+      .max(128, 'Password is too long.')
+      .regex(/[A-Z]/, 'Password must include at least one uppercase letter.')
+      .regex(/[a-z]/, 'Password must include at least one lowercase letter.')
+      .regex(/[0-9]/, 'Password must include at least one number.'),
+    confirmPassword: z.string().min(1, 'Please confirm your password.'),
+    rememberMe: z.boolean().optional(),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: 'Passwords do not match.',
+    path: ['confirmPassword'],
+  });
+
+const VALID_ROLES: UserRole[] = [
+  'admin',
+  'manager',
+  'executive',
+  'telecaller',
+  'engineer',
+  'commercial',
+  'director',
+  'customer',
+];
+
+function csvCell(value: unknown): string {
+  const str = String(value ?? '');
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+// Public Account Registration (Strictly Non-Privileged Role Assignment)
+apiRouter.post('/auth/register', async (req: Request, res: Response) => {
+  const ip = req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress || '127.0.0.1';
+  const ua = (req.headers['user-agent'] as string) || 'ElevatorCRM Client';
+
+  try {
+    const parsed = registerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      return res.status(400).json({
+        error: firstIssue?.message || 'Invalid registration details.',
+        fieldErrors: parsed.error.issues.reduce<Record<string, string>>((acc, issue) => {
+          const key = String(issue.path[0] || 'form');
+          if (!acc[key]) acc[key] = issue.message;
+          return acc;
+        }, {}),
+      });
+    }
+
+    const { name, email, phone, designation, password, rememberMe } = parsed.data;
+    const cleanEmail = email.trim().toLowerCase();
+
+    // Prevent duplicate email registrations (case-insensitive)
+    const existing = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
+      .limit(1);
+
+    if (existing.length > 0) {
+      return res.status(409).json({
+        error: 'An account with this email address already exists. Please sign in or reset your password.',
+      });
+    }
+
+    // Security policy: ignore any privileged role passed in request body; assign only safe non-privileged role
+    const requestedDesignation =
+      designation && PUBLIC_SIGNUP_DESIGNATIONS[designation] ? designation : 'Sales Executive';
+    const roleConfig = PUBLIC_SIGNUP_DESIGNATIONS[requestedDesignation];
+    const assignedRole = roleConfig.role;
+    const assignedDepartment = roleConfig.department;
+
+    const uid = `usr-${crypto.randomBytes(6).toString('hex')}`;
+    const passwordHash = hashPassword(password);
+
+    const [created] = await db
+      .insert(users)
+      .values({
+        uid,
+        name: name.trim(),
+        email: cleanEmail,
+        passwordHash,
+        role: assignedRole,
+        designation: requestedDesignation,
+        phone: phone.trim(),
+        department: assignedDepartment,
+        region: 'Bengaluru HQ',
+        isActive: true,
+        failedLoginAttempts: 0,
+      })
+      .returning();
+
+    // Create active authenticated session
+    const sessionId = generateSessionId();
+    const now = new Date();
+    const [createdSession] = await db
+      .insert(userSessions)
+      .values({
+        userId: created.id,
+        sessionId,
+        loginAt: now,
+        lastActivityAt: now,
+        sessionStatus: 'Active',
+        ipAddress: ip,
+        userAgent: ua,
+      })
+      .returning();
+
+    await recordLoginHistory({
+      userId: created.id,
+      userName: created.name,
+      email: created.email,
+      sessionId,
+      visitorId: req.headers['x-visitor-id'] as string,
+      visitorSessionId: req.headers['x-visitor-session-id'] as string,
+      loginStatus: 'Active',
+      authProvider: 'password',
+      req,
+    });
+
+    await logUserActivity({
+      userId: created.id,
+      sessionId,
+      eventType: 'Register',
+      moduleName: 'Authentication',
+      pagePath: '/signup',
+      actionName: `Created new account (${requestedDesignation})`,
+      result: 'Success',
+      metadata: { role: assignedRole, designation: requestedDesignation, rememberMe: !!rememberMe },
+    });
+
+    await logSecurityEvent({
+      eventType: 'USER_REGISTERED',
+      email: cleanEmail,
+      userId: created.id,
+      ipAddress: ip,
+      userAgent: ua,
+      details: `New user self-registered as non-privileged role '${assignedRole}' (${requestedDesignation})`,
+    });
+
+    await logAuditEvent({
+      userId: created.id,
+      userName: created.name,
+      userRole: created.role,
+      action: 'REGISTER',
+      entityType: 'USER',
+      entityId: String(created.id),
+      details: `Self-registered account ${created.email} assigned role ${created.role}`,
+      ipAddress: ip,
+    });
+
+    const permissions = await loadUserPermissions(created.role, created.customPermissions);
+
+    res.status(201).json({
+      user: { ...sanitizeUser(created), permissions },
+      sessionId,
+      token: sessionId,
+      redirectTab: 'dashboard',
+      session: createdSession,
+      message: 'Account created successfully! Welcome to Elevator Sales CRM.',
+    });
+  } catch (error: any) {
+    if (error?.code === '23505' || error?.cause?.code === '23505') {
+      return res.status(409).json({
+        error: 'An account with this email address already exists. Please sign in or reset your password.',
+      });
+    }
+    console.error('Registration error:', error);
+    res.status(500).json({ error: 'Unable to create account right now. Please try again.' });
   }
 });
 
@@ -167,6 +484,18 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         details: `Password verification failed (Attempt ${attempts}/5)`,
       });
 
+      await recordLoginHistory({
+        userId: targetUser.id,
+        userName: targetUser.name,
+        email: targetUser.email,
+        visitorId: req.headers['x-visitor-id'] as string,
+        visitorSessionId: req.headers['x-visitor-session-id'] as string,
+        loginStatus: 'Failed',
+        authProvider: 'password',
+        failureReason: `Invalid password (Attempt ${attempts}/5)`,
+        req,
+      });
+
       if (attempts >= 5) {
         return res.status(403).json({
           error: 'Account locked for 15 minutes due to 5 consecutive failed login attempts.',
@@ -215,6 +544,18 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
       metadata: { role: targetUser.role, rememberMe: !!rememberMe },
     });
 
+    await recordLoginHistory({
+      userId: targetUser.id,
+      userName: targetUser.name,
+      email: targetUser.email,
+      sessionId,
+      visitorId: req.headers['x-visitor-id'] as string,
+      visitorSessionId: req.headers['x-visitor-session-id'] as string,
+      loginStatus: 'Active',
+      authProvider: 'password',
+      req,
+    });
+
     // Log audit event
     await logAuditEvent({
       userId: targetUser.id,
@@ -233,7 +574,7 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
     const redirectTab = 'dashboard';
 
     res.json({
-      user: { ...targetUser, permissions },
+      user: { ...sanitizeUser(targetUser), permissions },
       sessionId,
       token: sessionId,
       redirectTab,
@@ -262,6 +603,18 @@ apiRouter.post('/auth/sync-google', requireAuth, async (req: AuthRequest, res: R
       actionName: `Authenticated via Firebase Auth as ${req.user.role}`,
       result: 'Success',
       metadata: { role: req.user.role, provider: 'firebase' },
+    });
+
+    await recordLoginHistory({
+      userId: req.user.id,
+      userName: req.user.name,
+      email: req.user.email,
+      sessionId: req.sessionId,
+      visitorId: req.headers['x-visitor-id'] as string,
+      visitorSessionId: req.headers['x-visitor-session-id'] as string,
+      loginStatus: 'Active',
+      authProvider: 'firebase',
+      req,
     });
 
     await logAuditEvent({
@@ -371,6 +724,24 @@ apiRouter.post('/auth/switch-role', requireAuth, async (req: AuthRequest, res: R
       metadata: { previousUserId: req.user.id, previousRole: req.user.role, newRole: targetUser.role },
     });
 
+    await recordLogoutHistory({
+      sessionId: req.sessionId,
+      status: 'Logged Out',
+      reason: `Switched role to ${targetUser.role}`,
+    });
+
+    await recordLoginHistory({
+      userId: targetUser.id,
+      userName: targetUser.name,
+      email: targetUser.email,
+      sessionId,
+      visitorId: req.headers['x-visitor-id'] as string,
+      visitorSessionId: req.headers['x-visitor-session-id'] as string,
+      loginStatus: 'Active',
+      authProvider: 'role_switch',
+      req,
+    });
+
     await logAuditEvent({
       userId: targetUser.id,
       userName: targetUser.name,
@@ -383,10 +754,9 @@ apiRouter.post('/auth/switch-role', requireAuth, async (req: AuthRequest, res: R
     });
 
     const permissions = await loadUserPermissions(targetUser.role, targetUser.customPermissions);
-    const { passwordHash: _omittedHash, ...safeUser } = targetUser;
 
     res.json({
-      user: { ...safeUser, permissions },
+      user: { ...sanitizeUser(targetUser), permissions },
       sessionId,
       token: sessionId,
       redirectTab: 'dashboard',
@@ -438,6 +808,14 @@ apiRouter.post('/auth/logout', async (req: Request, res: Response) => {
           updatedAt: now,
         })
         .where(eq(userSessions.id, sess.id));
+
+      await recordLogoutHistory({
+        sessionId: sess.sessionId,
+        visitorSessionId: req.headers['x-visitor-session-id'] as string,
+        visitorId: req.headers['x-visitor-id'] as string,
+        status: 'Logged Out',
+        reason: req.body?.reason || 'User Logout',
+      });
 
       await logUserActivity({
         userId: sess.userId,
@@ -540,12 +918,16 @@ apiRouter.post('/auth/track-activity', requireAuth, async (req: AuthRequest, res
 apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
   try {
     const { email } = req.body;
-    if (!email) {
+    if (!email || typeof email !== 'string' || !email.trim()) {
       return res.status(400).json({ error: 'Email address is required' });
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const match = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
+    const match = await db
+      .select({ id: users.id, email: users.email, isActive: users.isActive })
+      .from(users)
+      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
+      .limit(1);
 
     await logSecurityEvent({
       eventType: 'PASSWORD_RESET_REQUEST',
@@ -556,12 +938,30 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
       details: match.length > 0 ? `Password reset requested for ${cleanEmail}` : `Password reset requested for unknown email ${cleanEmail}`,
     });
 
+    if (match.length === 0 || !match[0].isActive) {
+      return res.json({
+        success: true,
+        message: 'If an active account matches that email address, a verification code has been generated.',
+      });
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    resetCodeStore.set(cleanEmail, {
+      codeHash: hashResetCode(code),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      attempts: 0,
+    });
+
+    const isProduction = process.env.NODE_ENV === 'production';
     res.json({
       success: true,
-      message: 'Password reset verification code dispatched to your registered address. For instant CRM verification, use PIN 882046.',
-      verificationCode: '882046',
+      message: isProduction
+        ? 'If an active account matches that email address, a verification code has been sent.'
+        : 'Password reset verification code generated for this preview session (expires in 10 minutes).',
+      ...(isProduction ? {} : { verificationCode: code }),
     });
   } catch (error: any) {
+    console.error('Forgot password error:', error);
     res.status(500).json({ error: 'Password reset request failed' });
   }
 });
@@ -574,20 +974,41 @@ apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
     if (!email || !verificationCode || !newPassword) {
       return res.status(400).json({ error: 'Email, verification code, and new password are required' });
     }
-    if (newPassword.length < 6) {
+    if (String(newPassword).length < 6) {
       return res.status(400).json({ error: 'New password must be at least 6 characters long' });
     }
-    if (verificationCode !== '882046' && verificationCode !== '123456') {
+
+    const cleanEmail = String(email).trim().toLowerCase();
+    const pending = resetCodeStore.get(cleanEmail);
+
+    if (!pending || Date.now() > pending.expiresAt) {
+      resetCodeStore.delete(cleanEmail);
+      return res.status(400).json({ error: 'Verification code expired or not found. Please request a new code.' });
+    }
+
+    if (pending.attempts >= 5) {
+      resetCodeStore.delete(cleanEmail);
+      return res.status(429).json({ error: 'Too many invalid verification attempts. Please request a new code.' });
+    }
+
+    const submittedCode = String(verificationCode).trim();
+    if (!verifyResetCode(submittedCode, pending.codeHash)) {
+      pending.attempts += 1;
+      resetCodeStore.set(cleanEmail, pending);
       return res.status(400).json({ error: 'Invalid verification code. Please check your verification PIN and try again.' });
     }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const match = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
+    const match = await db
+      .select({ id: users.id, email: users.email })
+      .from(users)
+      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
+      .limit(1);
     if (match.length === 0) {
+      resetCodeStore.delete(cleanEmail);
       return res.status(404).json({ error: 'User account not found' });
     }
 
-    const newHash = hashPassword(newPassword);
+    const newHash = hashPassword(String(newPassword));
     await db
       .update(users)
       .set({
@@ -598,6 +1019,8 @@ apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
       })
       .where(eq(users.id, match[0].id));
 
+    resetCodeStore.delete(cleanEmail);
+
     await logSecurityEvent({
       eventType: 'PASSWORD_RESET',
       email: cleanEmail,
@@ -607,6 +1030,7 @@ apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
 
     res.json({ success: true, message: 'Password reset successfully! You can now sign in with your new password.' });
   } catch (error: any) {
+    console.error('Reset password error:', error);
     res.status(500).json({ error: 'Password reset failed' });
   }
 });
@@ -622,6 +1046,7 @@ apiRouter.get('/users', requireAuth, async (req: AuthRequest, res: Response) => 
         name: users.name,
         email: users.email,
         role: users.role,
+        designation: users.designation,
         department: users.department,
         region: users.region,
         reportingManagerId: users.reportingManagerId,
@@ -640,22 +1065,39 @@ apiRouter.get('/users', requireAuth, async (req: AuthRequest, res: Response) => 
 // Admin creates user
 apiRouter.post('/users', requireAuth, requirePermission('users.manage'), async (req: AuthRequest, res: Response) => {
   try {
-    const { name, email, password, role, phone, department, region, reportingManagerId } = req.body;
-    if (!name || !email) {
+    const { name, email, password, role, designation, phone, department, region, reportingManagerId } = req.body;
+    if (!name || typeof name !== 'string' || !name.trim() || !email || typeof email !== 'string' || !email.trim()) {
       return res.status(400).json({ error: 'Name and email are required' });
     }
 
-    const uid = `usr-${Date.now().toString(36)}`;
-    const passwordHash = password && String(password).length >= 6 ? hashPassword(String(password)) : null;
+    const cleanEmail = email.trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+
+    const existing = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
+      .limit(1);
+    if (existing.length > 0) {
+      return res.status(409).json({ error: 'A user account with this email address already exists.' });
+    }
+
+    const resolvedRole: UserRole = VALID_ROLES.includes(role) ? role : 'executive';
+    const uid = `usr-${crypto.randomBytes(6).toString('hex')}`;
+    const passwordHash = password && String(password).length >= 8 ? hashPassword(String(password)) : null;
     const [created] = await db
       .insert(users)
       .values({
         uid,
-        name,
-        email: email.trim().toLowerCase(),
+        name: name.trim(),
+        email: cleanEmail,
         passwordHash,
-        role: role || 'executive',
-        phone: phone || null,
+        role: resolvedRole,
+        designation: designation ? String(designation).trim() : null,
+        phone: phone ? String(phone).trim() : null,
         department: department || 'Sales',
         region: region || 'Bengaluru HQ',
         reportingManagerId: reportingManagerId ? parseInt(reportingManagerId, 10) : null,
@@ -673,8 +1115,11 @@ apiRouter.post('/users', requireAuth, requirePermission('users.manage'), async (
       details: `Created new user ${created.name} (${created.email}) with role ${created.role}`,
     });
 
-    res.status(201).json(created);
+    res.status(201).json(sanitizeUser(created));
   } catch (error: any) {
+    if (error?.code === '23505' || error?.cause?.code === '23505') {
+      return res.status(409).json({ error: 'A user account with this email address already exists.' });
+    }
     console.error('Create user error:', error);
     res.status(500).json({ error: error.message || 'Failed to create user' });
   }
@@ -684,13 +1129,21 @@ apiRouter.post('/users', requireAuth, requirePermission('users.manage'), async (
 apiRouter.patch('/users/:id', requireAuth, requirePermission('users.manage'), async (req: AuthRequest, res: Response) => {
   try {
     const userId = parseInt(req.params.id, 10);
-    const { name, role, phone, department, region, reportingManagerId, isActive, customPermissions } = req.body;
+    if (!Number.isFinite(userId)) {
+      return res.status(400).json({ error: 'Invalid user ID' });
+    }
+    const { name, role, designation, phone, department, region, reportingManagerId, isActive, customPermissions } = req.body;
+
+    if (role !== undefined && !VALID_ROLES.includes(role)) {
+      return res.status(400).json({ error: 'Invalid role specified' });
+    }
 
     const [updated] = await db
       .update(users)
       .set({
-        ...(name !== undefined && { name }),
+        ...(name !== undefined && { name: String(name).trim() }),
         ...(role !== undefined && { role }),
+        ...(designation !== undefined && { designation: designation ? String(designation).trim() : null }),
         ...(phone !== undefined && { phone }),
         ...(department !== undefined && { department }),
         ...(region !== undefined && { region }),
@@ -702,6 +1155,10 @@ apiRouter.patch('/users/:id', requireAuth, requirePermission('users.manage'), as
       .where(eq(users.id, userId))
       .returning();
 
+    if (!updated) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
     await logAuditEvent({
       userId: req.user?.id,
       userName: req.user?.name,
@@ -712,7 +1169,7 @@ apiRouter.patch('/users/:id', requireAuth, requirePermission('users.manage'), as
       details: `Updated user ${updated.name}: role=${updated.role}, isActive=${updated.isActive}`,
     });
 
-    res.json(updated);
+    res.json(sanitizeUser(updated));
   } catch (error: any) {
     console.error('Update user error:', error);
     res.status(500).json({ error: 'Failed to update user' });
@@ -2338,17 +2795,17 @@ apiRouter.get('/reports/export', requireAuth, requirePermission('reports.export'
       const allQuotes = await db.select().from(quotations).orderBy(desc(quotations.createdAt));
       const headers = ['Quotation ID', 'Customer Name', 'Project Name', 'Lifts', 'Amount (INR)', 'Status', 'Date', 'Valid Until'];
       const rows = allQuotes.map((q) => [
-        q.quotationNumber,
-        `"${q.customerName.replace(/"/g, '""')}"`,
-        `"${q.projectName.replace(/"/g, '""')}"`,
+        csvCell(q.quotationNumber),
+        csvCell(q.customerName),
+        csvCell(q.projectName),
         q.numberOfLifts,
         q.quotationAmount,
-        q.status,
-        q.quotationDate,
-        q.validUntil || '',
+        csvCell(q.status),
+        csvCell(q.quotationDate),
+        csvCell(q.validUntil || ''),
       ]);
       const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="quotations_report.csv"');
       return res.send(csv);
     }
@@ -2357,19 +2814,19 @@ apiRouter.get('/reports/export', requireAuth, requirePermission('reports.export'
       const allEnqs = await db.select().from(enquiries).orderBy(desc(enquiries.createdAt));
       const headers = ['Enquiry ID', 'Customer', 'Project', 'Lift Type', 'Quantity', 'Floors', 'Rated Capacity', 'Speed', 'Review Status', 'Status'];
       const rows = allEnqs.map((e) => [
-        e.enquiryNumber,
-        `"${e.customerName.replace(/"/g, '""')}"`,
-        `"${e.projectName.replace(/"/g, '""')}"`,
-        e.liftType,
+        csvCell(e.enquiryNumber),
+        csvCell(e.customerName),
+        csvCell(e.projectName),
+        csvCell(e.liftType),
         e.liftQuantity,
-        e.numberOfFloors,
-        `"${(e.ratedCapacity || '').replace(/"/g, '""')}"`,
-        e.ratedSpeed || '',
-        e.technicalReviewStatus,
-        e.status,
+        e.numberOfFloors || 0,
+        csvCell(e.ratedCapacity || ''),
+        csvCell(e.ratedSpeed || ''),
+        csvCell(e.technicalReviewStatus),
+        csvCell(e.status),
       ]);
       const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="enquiries_report.csv"');
       return res.send(csv);
     }
@@ -2378,20 +2835,20 @@ apiRouter.get('/reports/export', requireAuth, requirePermission('reports.export'
     const allLeads = await db.select().from(leads).orderBy(desc(leads.createdAt));
     const headers = ['Lead ID', 'Customer Name', 'Company', 'Mobile', 'Project', 'Location', 'Building Type', 'Floors', 'Lift Qty', 'Status', 'Source'];
     const rows = allLeads.map((l) => [
-      l.leadNumber,
-      `"${l.customerName.replace(/"/g, '""')}"`,
-      `"${(l.companyName || '').replace(/"/g, '""')}"`,
-      l.mobileNumber,
-      `"${l.projectName.replace(/"/g, '""')}"`,
-      `"${l.projectLocation.replace(/"/g, '""')}"`,
-      l.buildingType,
+      csvCell(l.leadNumber),
+      csvCell(l.customerName),
+      csvCell(l.companyName || ''),
+      csvCell(l.mobileNumber),
+      csvCell(l.projectName),
+      csvCell(l.projectLocation),
+      csvCell(l.buildingType),
       l.numberOfFloors || 0,
       l.requiredLiftQty,
-      l.status,
-      l.leadSource,
+      csvCell(l.status),
+      csvCell(l.leadSource),
     ]);
     const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="leads_report.csv"');
     res.send(csv);
   } catch (error: any) {
@@ -2468,6 +2925,7 @@ apiRouter.patch('/settings', requireAuth, requirePermission('settings.manage'), 
 // Admin Monitoring Summary Cards
 apiRouter.get('/monitoring/summary', requireAuth, requirePermission('activity.view'), async (req: AuthRequest, res: Response) => {
   try {
+    await expireStaleSessions();
     const today = new Date().toISOString().split('T')[0];
 
     const [regUsers] = await db.select({ count: sql<number>`count(*)::int` }).from(users);
@@ -2498,6 +2956,7 @@ apiRouter.get('/monitoring/summary', requireAuth, requirePermission('activity.vi
 // Admin Sessions List with filters
 apiRouter.get('/monitoring/sessions', requireAuth, requirePermission('activity.view'), async (req: AuthRequest, res: Response) => {
   try {
+    await expireStaleSessions();
     const { search, role, status, date } = req.query;
 
     let query = db
@@ -2654,6 +3113,12 @@ apiRouter.post('/monitoring/sessions/:id/revoke', requireAuth, requirePermission
       })
       .where(eq(userSessions.id, sId))
       .returning();
+
+    await recordLogoutHistory({
+      sessionId: sess.sessionId,
+      status: 'Revoked',
+      reason: 'Admin Revoked',
+    });
 
     await logSecurityEvent({
       eventType: 'SESSION_REVOKED',

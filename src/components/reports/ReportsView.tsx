@@ -34,6 +34,7 @@ export const ReportsView: React.FC = () => {
   const { showToast } = useToast();
   const [data, setData] = useState<ReportData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exportingType, setExportingType] = useState<'leads' | 'quotations' | 'enquiries' | null>(null);
 
   const loadReports = async () => {
     setLoading(true);
@@ -51,8 +52,17 @@ export const ReportsView: React.FC = () => {
     loadReports();
   }, []);
 
-  const handleExport = (type: 'leads' | 'quotations' | 'enquiries') => {
-    window.open(api.exportCsvUrl(type), '_blank');
+  const handleExport = async (type: 'leads' | 'quotations' | 'enquiries') => {
+    if (exportingType) return;
+    setExportingType(type);
+    try {
+      await api.downloadReportCsv(type);
+      showToast(`Exported ${type} report CSV successfully.`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || `Failed to export ${type} CSV`, 'error');
+    } finally {
+      setExportingType(null);
+    }
   };
 
   const totalWonValue = data?.quotationsByStatus
@@ -87,22 +97,28 @@ export const ReportsView: React.FC = () => {
               <Download className="w-3.5 h-3.5" /> Export:
             </span>
             <button
+              type="button"
               onClick={() => handleExport('leads')}
-              className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold shadow-xs"
+              disabled={exportingType !== null}
+              className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 rounded-lg text-xs font-semibold shadow-xs cursor-pointer"
             >
-              Leads CSV
+              {exportingType === 'leads' ? 'Exporting...' : 'Leads CSV'}
             </button>
             <button
+              type="button"
               onClick={() => handleExport('quotations')}
-              className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold shadow-xs"
+              disabled={exportingType !== null}
+              className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 rounded-lg text-xs font-semibold shadow-xs cursor-pointer"
             >
-              Quotes CSV
+              {exportingType === 'quotations' ? 'Exporting...' : 'Quotes CSV'}
             </button>
             <button
+              type="button"
               onClick={() => handleExport('enquiries')}
-              className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold shadow-xs"
+              disabled={exportingType !== null}
+              className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 rounded-lg text-xs font-semibold shadow-xs cursor-pointer"
             >
-              Enquiries CSV
+              {exportingType === 'enquiries' ? 'Exporting...' : 'Enquiries CSV'}
             </button>
           </div>
         </div>

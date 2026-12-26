@@ -1,33 +1,40 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
   doublePrecision,
+  index,
   integer,
   pgTable,
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 // Users table with role-based access control and organizational hierarchies
-export const users = pgTable('users', {
-  id: serial('id').primaryKey(),
-  uid: text('uid').notNull().unique(), // Firebase Auth UID or system user ID
-  email: text('email').notNull(),
-  name: text('name').notNull(),
-  passwordHash: text('password_hash'), // Secure hashed password (salt:hash)
-  role: text('role').notNull().default('executive'), // 'admin' | 'manager' | 'executive' | 'telecaller' | 'engineer' | 'commercial' | 'director' | 'customer'
-  phone: text('phone'),
-  department: text('department').default('Sales'),
-  region: text('region').default('Bengaluru HQ'),
-  reportingManagerId: integer('reporting_manager_id'),
-  customPermissions: text('custom_permissions'), // Optional JSON array string of permission overrides
-  failedLoginAttempts: integer('failed_login_attempts').default(0).notNull(),
-  lockoutUntil: timestamp('lockout_until'),
-  isActive: boolean('is_active').default(true).notNull(),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-  updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+export const users = pgTable(
+  'users',
+  {
+    id: serial('id').primaryKey(),
+    uid: text('uid').notNull().unique(), // Firebase Auth UID or system user ID
+    email: text('email').notNull(),
+    name: text('name').notNull(),
+    passwordHash: text('password_hash'), // Secure hashed password (salt:hash)
+    role: text('role').notNull().default('executive'), // 'admin' | 'manager' | 'executive' | 'telecaller' | 'engineer' | 'commercial' | 'director' | 'customer'
+    designation: text('designation'), // Optional job title / designation entered at signup or by admin
+    phone: text('phone'),
+    department: text('department').default('Sales'),
+    region: text('region').default('Bengaluru HQ'),
+    reportingManagerId: integer('reporting_manager_id'),
+    customPermissions: text('custom_permissions'), // Optional JSON array string of permission overrides
+    failedLoginAttempts: integer('failed_login_attempts').default(0).notNull(),
+    lockoutUntil: timestamp('lockout_until'),
+    isActive: boolean('is_active').default(true).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('idx_users_email_lower').on(sql`lower(${table.email})`)]
+);
 
 // Role permissions matrix table
 export const rolePermissions = pgTable('role_permissions', {
@@ -270,22 +277,153 @@ export const userSessions = pgTable('user_sessions', {
 });
 
 // User Activity Logs table (Feature: Track Which Pages and Modules Each User Visits)
-export const userActivityLogs = pgTable('user_activity_logs', {
-  id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
-    .notNull(),
-  sessionId: text('session_id'),
-  eventType: text('event_type').notNull(), // 'Page View' | 'Create' | 'Update' | 'Delete' | 'Export' | 'Login' | 'Logout' | 'Access Denied' | 'Heartbeat'
-  moduleName: text('module_name').notNull(), // 'Dashboard' | 'Leads' | 'Site Visits' | 'Enquiries' | 'Quotations' | 'Follow-ups' | 'Calls' | 'Reports' | 'Settings' | 'Users' | 'Monitoring' | 'Audit'
-  pagePath: text('page_path').notNull(),
-  actionName: text('action_name').notNull(),
-  recordType: text('record_type'), // 'Lead' | 'Visit' | 'Enquiry' | 'Quotation' | 'User' | 'Session' | 'Settings'
-  recordId: text('record_id'),
-  eventTimestamp: timestamp('event_timestamp').defaultNow().notNull(),
-  result: text('result').notNull().default('Success'), // 'Success' | 'Denied' | 'Failed'
-  metadata: text('metadata'), // JSON string with limited, non-sensitive event details
-});
+export const userActivityLogs = pgTable(
+  'user_activity_logs',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    visitorId: text('visitor_id'),
+    sessionId: text('session_id'),
+    eventType: text('event_type').notNull(), // 'Page View' | 'Create' | 'Update' | 'Delete' | 'Export' | 'Login' | 'Logout' | 'Access Denied' | 'Heartbeat' | 'Role Switch'
+    moduleName: text('module_name').notNull(), // 'Dashboard' | 'Leads' | 'Site Visits' | 'Enquiries' | 'Quotations' | 'Follow-ups' | 'Calls' | 'Reports' | 'Settings' | 'Users' | 'Monitoring' | 'Audit' | 'Analytics'
+    pagePath: text('page_path').notNull(),
+    actionName: text('action_name').notNull(),
+    recordType: text('record_type'), // 'Lead' | 'Visit' | 'Enquiry' | 'Quotation' | 'User' | 'Session' | 'Settings' | 'Report'
+    recordId: text('record_id'),
+    eventTimestamp: timestamp('event_timestamp').defaultNow().notNull(),
+    result: text('result').notNull().default('Success'), // 'Success' | 'Denied' | 'Failed'
+    metadata: text('metadata'), // JSON string with limited, non-sensitive event details
+  },
+  (table) => [
+    index('idx_user_activity_user_id').on(table.userId),
+    index('idx_user_activity_visitor_id').on(table.visitorId),
+    index('idx_user_activity_session_id').on(table.sessionId),
+    index('idx_user_activity_timestamp').on(table.eventTimestamp),
+  ]
+);
+
+// Website Visitors table (Tracks both Guest and Registered visitors)
+export const websiteVisitors = pgTable(
+  'website_visitors',
+  {
+    id: serial('id').primaryKey(),
+    visitorId: text('visitor_id').notNull().unique(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    visitorType: text('visitor_type').notNull().default('Guest'), // 'Guest' | 'Registered User'
+    firstVisitAt: timestamp('first_visit_at').defaultNow().notNull(),
+    lastVisitAt: timestamp('last_visit_at').defaultNow().notNull(),
+    totalVisits: integer('total_visits').default(1).notNull(),
+    browserName: text('browser_name').default('Unknown').notNull(),
+    operatingSystem: text('operating_system').default('Unknown').notNull(),
+    deviceType: text('device_type').default('Desktop').notNull(), // 'Desktop' | 'Mobile' | 'Tablet'
+    lastSessionId: text('last_session_id'),
+    referralSource: text('referral_source').default('Direct'),
+    isOnline: boolean('is_online').default(true).notNull(),
+    lastHeartbeatAt: timestamp('last_heartbeat_at').defaultNow().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_website_visitors_user_id').on(table.userId),
+    index('idx_website_visitors_type').on(table.visitorType),
+    index('idx_website_visitors_last_visit').on(table.lastVisitAt),
+    index('idx_website_visitors_is_online').on(table.isOnline),
+  ]
+);
+
+// Visitor Sessions table (Tracks every browsing session for guests and registered users)
+export const visitorSessions = pgTable(
+  'visitor_sessions',
+  {
+    id: serial('id').primaryKey(),
+    sessionId: text('session_id').notNull().unique(),
+    visitorId: text('visitor_id')
+      .references(() => websiteVisitors.visitorId, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    startedAt: timestamp('started_at').defaultNow().notNull(),
+    lastActivityAt: timestamp('last_activity_at').defaultNow().notNull(),
+    endedAt: timestamp('ended_at'),
+    durationSeconds: integer('duration_seconds').default(0).notNull(),
+    activeSeconds: integer('active_seconds').default(0).notNull(),
+    status: text('status').notNull().default('Active'), // 'Active' | 'Logged Out' | 'Expired' | 'Revoked' | 'Ended'
+    endReason: text('end_reason'),
+    browserName: text('browser_name').default('Unknown').notNull(),
+    operatingSystem: text('operating_system').default('Unknown').notNull(),
+    deviceType: text('device_type').default('Desktop').notNull(),
+    referralSource: text('referral_source').default('Direct'),
+    landingPage: text('landing_page').default('/'),
+    ipAddress: text('ip_address'),
+    userAgent: text('user_agent'),
+    pageViewsCount: integer('page_views_count').default(0).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_visitor_sessions_visitor_id').on(table.visitorId),
+    index('idx_visitor_sessions_user_id').on(table.userId),
+    index('idx_visitor_sessions_status').on(table.status),
+    index('idx_visitor_sessions_started_at').on(table.startedAt),
+  ]
+);
+
+// Page Visit Logs table (Tracks every page visited and time spent per page)
+export const pageVisitLogs = pgTable(
+  'page_visit_logs',
+  {
+    id: serial('id').primaryKey(),
+    visitorId: text('visitor_id')
+      .references(() => websiteVisitors.visitorId, { onDelete: 'cascade' })
+      .notNull(),
+    sessionId: text('session_id').notNull(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    pageName: text('page_name').notNull(),
+    pageUrl: text('page_url').notNull(),
+    visitedAt: timestamp('visited_at').defaultNow().notNull(),
+    exitedAt: timestamp('exited_at'),
+    timeSpentSeconds: integer('time_spent_seconds').default(0).notNull(),
+    referrerUrl: text('referrer_url'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_page_visit_visitor_id').on(table.visitorId),
+    index('idx_page_visit_session_id').on(table.sessionId),
+    index('idx_page_visit_user_id').on(table.userId),
+    index('idx_page_visit_page_url').on(table.pageUrl),
+    index('idx_page_visit_visited_at').on(table.visitedAt),
+  ]
+);
+
+// Login History table (Dedicated audit of user logins, logouts, durations, and statuses)
+export const loginHistory = pgTable(
+  'login_history',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    visitorId: text('visitor_id'),
+    userName: text('user_name').notNull(),
+    email: text('email').notNull(),
+    sessionId: text('session_id'),
+    loginAt: timestamp('login_at').defaultNow().notNull(),
+    logoutAt: timestamp('logout_at'),
+    sessionDurationSeconds: integer('session_duration_seconds').default(0).notNull(),
+    loginStatus: text('login_status').notNull().default('Active'), // 'Active' | 'Logged Out' | 'Expired' | 'Revoked' | 'Failed'
+    authProvider: text('auth_provider').notNull().default('password'), // 'password' | 'firebase' | 'role_switch'
+    ipAddress: text('ip_address'),
+    userAgent: text('user_agent'),
+    failureReason: text('failure_reason'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_login_history_user_id').on(table.userId),
+    index('idx_login_history_session_id').on(table.sessionId),
+    index('idx_login_history_login_at').on(table.loginAt),
+    index('idx_login_history_status').on(table.loginStatus),
+  ]
+);
 
 // Security Events table (Feature: Failed Logins, Lockouts & Access Denied Tracking)
 export const securityEvents = pgTable('security_events', {
@@ -314,6 +452,48 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   assignedEnquiries: many(enquiries, { relationName: 'assignedEngineer' }),
   sessions: many(userSessions),
   activityLogs: many(userActivityLogs),
+  visitorProfiles: many(websiteVisitors),
+  visitorSessions: many(visitorSessions),
+  pageVisits: many(pageVisitLogs),
+  loginRecords: many(loginHistory),
+}));
+
+export const websiteVisitorsRelations = relations(websiteVisitors, ({ one, many }) => ({
+  user: one(users, {
+    fields: [websiteVisitors.userId],
+    references: [users.id],
+  }),
+  sessions: many(visitorSessions),
+  pageVisits: many(pageVisitLogs),
+}));
+
+export const visitorSessionsRelations = relations(visitorSessions, ({ one }) => ({
+  visitor: one(websiteVisitors, {
+    fields: [visitorSessions.visitorId],
+    references: [websiteVisitors.visitorId],
+  }),
+  user: one(users, {
+    fields: [visitorSessions.userId],
+    references: [users.id],
+  }),
+}));
+
+export const pageVisitLogsRelations = relations(pageVisitLogs, ({ one }) => ({
+  visitor: one(websiteVisitors, {
+    fields: [pageVisitLogs.visitorId],
+    references: [websiteVisitors.visitorId],
+  }),
+  user: one(users, {
+    fields: [pageVisitLogs.userId],
+    references: [users.id],
+  }),
+}));
+
+export const loginHistoryRelations = relations(loginHistory, ({ one }) => ({
+  user: one(users, {
+    fields: [loginHistory.userId],
+    references: [users.id],
+  }),
 }));
 
 export const userSessionsRelations = relations(userSessions, ({ one, many }) => ({

@@ -3,6 +3,7 @@ import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { ToastProvider } from './context/ToastContext.tsx';
 import { AppLayout } from './components/layout/AppLayout.tsx';
 import { LoginView } from './components/auth/LoginView.tsx';
+import { SignupView } from './components/auth/SignupView.tsx';
 import { DashboardView } from './components/dashboard/DashboardView.tsx';
 import { LeadsView } from './components/leads/LeadsView.tsx';
 import { SiteVisitsView } from './components/visits/SiteVisitsView.tsx';
@@ -12,21 +13,63 @@ import { FollowUpsView } from './components/followups/FollowUpsView.tsx';
 import { CallsView } from './components/calls/CallsView.tsx';
 import { AuditView } from './components/audit/AuditView.tsx';
 import { MonitoringView } from './components/monitoring/MonitoringView.tsx';
+import { VisitorAnalyticsView } from './components/analytics/VisitorAnalyticsView.tsx';
 import { ReportsView } from './components/reports/ReportsView.tsx';
 import { SettingsView } from './components/settings/SettingsView.tsx';
 import { Enquiry, Lead } from './types/crm.ts';
+import { initVisitorTracking, recordPageVisit } from './lib/visitorTracker.ts';
 import { RefreshCw } from 'lucide-react';
 
+const TAB_PAGE_NAMES: Record<string, string> = {
+  dashboard: 'Dashboard',
+  leads: 'Leads Management',
+  visits: 'Site Visits',
+  enquiries: 'Technical Enquiries',
+  quotations: 'Quotations & Sales',
+  followups: 'Follow-ups',
+  calls: 'Call Records',
+  reports: 'Reports & Analytics',
+  monitoring: 'Activity Monitoring',
+  analytics: 'Visitor Analytics',
+  audit: 'Audit Log',
+  settings: 'Settings',
+};
+
 const MainApp: React.FC = () => {
-  const { user, isLoading, trackPage } = useAuth();
+  const { user, isLoading, trackPage, clearAuthError } = useAuth();
   const [currentTab, setCurrentTab] = useState('dashboard');
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [loginPrefillEmail, setLoginPrefillEmail] = useState('');
 
   // Cross-module prefill states
   const [activeLeadForEnquiry, setActiveLeadForEnquiry] = useState<Lead | null>(null);
   const [activeEnquiryForQuote, setActiveEnquiryForQuote] = useState<Enquiry | null>(null);
 
+  // Initialize visitor tracking immediately for both guests and registered users
+  useEffect(() => {
+    initVisitorTracking(window.location.pathname || '/');
+  }, []);
+
+  // Track Login / Signup Page when unauthenticated, and active CRM tab when authenticated
+  useEffect(() => {
+    if (isLoading) return;
+    if (!user) {
+      if (authMode === 'signup') {
+        recordPageVisit('Signup Page', '/signup');
+      } else {
+        recordPageVisit('Login Page', '/login');
+      }
+      return;
+    }
+    const pageName = TAB_PAGE_NAMES[currentTab] || currentTab;
+    const pageUrl = `/${currentTab}`;
+    recordPageVisit(pageName, pageUrl);
+  }, [isLoading, user?.id, currentTab, authMode]);
+
   useEffect(() => {
     if (user) {
+      setAuthMode('login');
+      setCurrentTab('dashboard');
       trackPage('Dashboard', '/dashboard');
     }
   }, [user?.id]);
@@ -46,7 +89,26 @@ const MainApp: React.FC = () => {
   }
 
   if (!user) {
-    return <LoginView />;
+    if (authMode === 'signup') {
+      return (
+        <SignupView
+          onBackToLogin={(prefillEmail) => {
+            clearAuthError();
+            if (prefillEmail) setLoginPrefillEmail(prefillEmail);
+            setAuthMode('login');
+          }}
+        />
+      );
+    }
+    return (
+      <LoginView
+        initialEmail={loginPrefillEmail}
+        onOpenSignup={() => {
+          clearAuthError();
+          setAuthMode('signup');
+        }}
+      />
+    );
   }
 
   const handleOpenNewLead = () => {
@@ -126,6 +188,8 @@ const MainApp: React.FC = () => {
       {currentTab === 'calls' && <CallsView onOpenNewLead={handleOpenNewLead} />}
 
       {currentTab === 'monitoring' && <MonitoringView />}
+
+      {currentTab === 'analytics' && <VisitorAnalyticsView />}
 
       {currentTab === 'audit' && <AuditView />}
 

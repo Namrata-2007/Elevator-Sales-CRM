@@ -89,6 +89,7 @@ export const SettingsView: React.FC = () => {
   const [matrix, setMatrix] = useState<RolePermission[]>([]);
   const [loading, setLoading] = useState(true);
   const [savingCompany, setSavingCompany] = useState(false);
+  const [creatingUser, setCreatingUser] = useState(false);
 
   // New User Form Modal (Admin only)
   const [isAddUserOpen, setIsAddUserOpen] = useState(false);
@@ -143,6 +144,8 @@ export const SettingsView: React.FC = () => {
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creatingUser) return;
+    setCreatingUser(true);
     try {
       await api.createUser({
         ...newUserData,
@@ -162,6 +165,8 @@ export const SettingsView: React.FC = () => {
       loadAll();
     } catch (err: any) {
       showToast(err.message || 'Failed to create user', 'error');
+    } finally {
+      setCreatingUser(false);
     }
   };
 
@@ -442,7 +447,7 @@ export const SettingsView: React.FC = () => {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 text-[11px]">
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
                 <span className="text-slate-400 block text-[10px] uppercase font-bold">Relational Tables</span>
-                <span className="text-slate-900 font-bold">8 Normalized Tables</span>
+                <span className="text-slate-900 font-bold">18 Normalized Tables</span>
               </div>
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
                 <span className="text-slate-400 block text-[10px] uppercase font-bold">Data Isolation</span>
@@ -505,6 +510,7 @@ export const SettingsView: React.FC = () => {
                         <td className="py-3 px-4">
                           <div className="font-semibold text-slate-900">{u.name}</div>
                           <div className="text-slate-500 text-[11px] font-mono">{u.email}</div>
+                          {u.designation && <div className="text-blue-600 text-[10px] font-medium">{u.designation}</div>}
                           {u.phone && <div className="text-slate-400 text-[10px]">{u.phone}</div>}
                         </td>
                         <td className="py-3 px-4">
@@ -849,9 +855,10 @@ export const SettingsView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow-xs"
+                  disabled={creatingUser}
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white font-semibold rounded-xl shadow-xs"
                 >
-                  Create Account
+                  {creatingUser ? 'Creating...' : 'Create Account'}
                 </button>
               </div>
             </form>
