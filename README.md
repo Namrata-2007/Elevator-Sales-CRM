@@ -171,8 +171,8 @@ Create `.env` files based on your application's configuration.
 Example:
 
 ```env
-PORT=5000
-DATABASE_URL=YOUR_DATABASE_CONNECTION
+PORT=3000
+MONGODB_URI=YOUR_MONGODB_ATLAS_CONNECTION_STRING
 JWT_SECRET=YOUR_SECURE_SECRET
 ```
 
