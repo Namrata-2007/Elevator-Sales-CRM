@@ -1,15 +1,16 @@
 import crypto from 'crypto';
 import { Request } from 'express';
-import { db } from '../db/index.ts';
+import { getNextSequence, isDatabaseConnected, isDuplicateKeyError } from '../db/index.ts';
 import {
-  websiteVisitors,
-  visitorSessions,
-  pageVisitLogs,
-  loginHistory,
-  userSessions,
-  userActivityLogs,
+  User,
+  WebsiteVisitor,
+  VisitorSession,
+  PageVisitLog,
+  LoginHistory,
+  UserSession,
+  UserActivityLog,
+  type IVisitorSession,
 } from '../db/schema.ts';
-import { eq, and, lt, desc, ne, sql, inArray } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 
 // Thresholds for automatic session expiration
@@ -17,7 +18,8 @@ export const VISITOR_IDLE_EXPIRE_MS = 2 * 60 * 1000; // 2 minutes without heartb
 export const AUTH_IDLE_EXPIRE_MS = 15 * 60 * 1000; // 15 minutes idle for authenticated CRM sessions
 
 // Keys stripped from activity metadata to avoid storing sensitive data
-const SENSITIVE_KEY_PATTERN = /(password|passwd|secret|token|authorization|cookie|apikey|api_key|verificationcode|pin|creditcard|cardnumber|cvv|ssn)/i;
+const SENSITIVE_KEY_PATTERN =
+  /(password|passwd|secret|token|authorization|cookie|apikey|api_key|verificationcode|pin|creditcard|cardnumber|cvv|ssn)/i;
 
 export function sanitizeMetadata(input: any, depth = 0): any {
   if (input === null || input === undefined) return null;
@@ -146,11 +148,9 @@ export async function resolveOptionalUserId(req: Request): Promise<number | null
 
   try {
     if (token.startsWith('sess_')) {
-      const [sess] = await db
-        .select({ userId: userSessions.userId, sessionStatus: userSessions.sessionStatus })
-        .from(userSessions)
-        .where(eq(userSessions.sessionId, token))
-        .limit(1);
+      const sess = await UserSession.findOne({ sessionId: token })
+        .select({ userId: 1, sessionStatus: 1, _id: 0 })
+        .lean();
       if (sess && sess.sessionStatus === 'Active') {
         return sess.userId;
       }
@@ -159,12 +159,9 @@ export async function resolveOptionalUserId(req: Request): Promise<number | null
 
     const decoded = await adminAuth.verifyIdToken(token);
     if (!decoded?.uid) return null;
-    const { users } = await import('../db/schema.ts');
-    const [u] = await db
-      .select({ id: users.id, isActive: users.isActive })
-      .from(users)
-      .where(eq(users.uid, decoded.uid))
-      .limit(1);
+    const u = await User.findOne({ uid: decoded.uid })
+      .select({ id: 1, isActive: 1, _id: 0 })
+      .lean();
     return u && u.isActive ? u.id : null;
   } catch {
     return null;
@@ -177,6 +174,7 @@ export async function resolveOptionalUserId(req: Request): Promise<number | null
  */
 let lastExpiryRunMs = 0;
 export async function expireStaleSessions(force = false): Promise<void> {
+  if (!isDatabaseConnected()) return;
   const nowMs = Date.now();
   if (!force && nowMs - lastExpiryRunMs < 30_000) return;
   lastExpiryRunMs = nowMs;
@@ -187,109 +185,125 @@ export async function expireStaleSessions(force = false): Promise<void> {
 
   try {
     // 1. Expire visitor sessions with no heartbeat for > VISITOR_IDLE_EXPIRE_MS
-    const staleVisitorSessions = await db
-      .select({
-        id: visitorSessions.id,
-        sessionId: visitorSessions.sessionId,
-        visitorId: visitorSessions.visitorId,
-        startedAt: visitorSessions.startedAt,
-        lastActivityAt: visitorSessions.lastActivityAt,
-      })
-      .from(visitorSessions)
-      .where(and(eq(visitorSessions.status, 'Active'), lt(visitorSessions.lastActivityAt, visitorCutoff)))
-      .limit(200);
+    const staleVisitorSessions = await VisitorSession.find({
+      status: 'Active',
+      lastActivityAt: { $lt: visitorCutoff },
+    })
+      .select({ id: 1, sessionId: 1, visitorId: 1, startedAt: 1, lastActivityAt: 1 })
+      .limit(200)
+      .lean();
 
     for (const s of staleVisitorSessions) {
       const ended = new Date(s.lastActivityAt);
-      const duration = Math.max(1, Math.round((ended.getTime() - new Date(s.startedAt).getTime()) / 1000));
-      await db
-        .update(visitorSessions)
-        .set({
-          status: 'Expired',
-          endReason: 'Heartbeat Timeout',
-          endedAt: ended,
-          durationSeconds: duration,
-          updatedAt: now,
-        })
-        .where(eq(visitorSessions.id, s.id));
+      const duration = Math.max(
+        1,
+        Math.round((ended.getTime() - new Date(s.startedAt).getTime()) / 1000)
+      );
+      await VisitorSession.updateOne(
+        { id: s.id },
+        {
+          $set: {
+            status: 'Expired',
+            endReason: 'Heartbeat Timeout',
+            endedAt: ended,
+            durationSeconds: duration,
+            updatedAt: now,
+          },
+        }
+      );
 
       // Close any dangling open page visit for this session
-      const openPages = await db
-        .select({ id: pageVisitLogs.id, visitedAt: pageVisitLogs.visitedAt })
-        .from(pageVisitLogs)
-        .where(and(eq(pageVisitLogs.sessionId, s.sessionId), sql`${pageVisitLogs.exitedAt} IS NULL`))
-        .limit(10);
+      const openPages = await PageVisitLog.find({
+        sessionId: s.sessionId,
+        exitedAt: null,
+      })
+        .select({ id: 1, visitedAt: 1 })
+        .limit(10)
+        .lean();
 
       for (const pv of openPages) {
-        const spent = Math.max(1, Math.round((ended.getTime() - new Date(pv.visitedAt).getTime()) / 1000));
-        await db
-          .update(pageVisitLogs)
-          .set({
-            exitedAt: ended,
-            timeSpentSeconds: Math.min(spent, 3600),
-          })
-          .where(eq(pageVisitLogs.id, pv.id));
+        const spent = Math.max(
+          1,
+          Math.round((ended.getTime() - new Date(pv.visitedAt).getTime()) / 1000)
+        );
+        await PageVisitLog.updateOne(
+          { id: pv.id },
+          {
+            $set: {
+              exitedAt: ended,
+              timeSpentSeconds: Math.min(spent, 3600),
+            },
+          }
+        );
       }
     }
 
     // 2. Mark visitors offline if their heartbeat is stale and they have no active session
-    const staleOnlineVisitors = await db
-      .select({ id: websiteVisitors.id, visitorId: websiteVisitors.visitorId })
-      .from(websiteVisitors)
-      .where(and(eq(websiteVisitors.isOnline, true), lt(websiteVisitors.lastHeartbeatAt, visitorCutoff)))
-      .limit(200);
+    const staleOnlineVisitors = await WebsiteVisitor.find({
+      isOnline: true,
+      lastHeartbeatAt: { $lt: visitorCutoff },
+    })
+      .select({ id: 1, visitorId: 1 })
+      .limit(200)
+      .lean();
 
     if (staleOnlineVisitors.length > 0) {
       const vIds = staleOnlineVisitors.map((v) => v.visitorId);
-      const stillActive = await db
-        .select({ visitorId: visitorSessions.visitorId })
-        .from(visitorSessions)
-        .where(and(inArray(visitorSessions.visitorId, vIds), eq(visitorSessions.status, 'Active')));
+      const stillActive = await VisitorSession.find({
+        visitorId: { $in: vIds },
+        status: 'Active',
+      })
+        .select({ visitorId: 1 })
+        .lean();
       const activeSet = new Set(stillActive.map((a) => a.visitorId));
       const toOffline = vIds.filter((vid) => !activeSet.has(vid));
       if (toOffline.length > 0) {
-        await db
-          .update(websiteVisitors)
-          .set({ isOnline: false, updatedAt: now })
-          .where(inArray(websiteVisitors.visitorId, toOffline));
+        await WebsiteVisitor.updateMany(
+          { visitorId: { $in: toOffline } },
+          { $set: { isOnline: false, updatedAt: now } }
+        );
       }
     }
 
     // 3. Expire authenticated user_sessions + login_history idle > 15 minutes
-    const staleAuthSessions = await db
-      .select({
-        id: userSessions.id,
-        sessionId: userSessions.sessionId,
-        loginAt: userSessions.loginAt,
-        lastActivityAt: userSessions.lastActivityAt,
-      })
-      .from(userSessions)
-      .where(and(eq(userSessions.sessionStatus, 'Active'), lt(userSessions.lastActivityAt, authCutoff)))
-      .limit(100);
+    const staleAuthSessions = await UserSession.find({
+      sessionStatus: 'Active',
+      lastActivityAt: { $lt: authCutoff },
+    })
+      .select({ id: 1, sessionId: 1, loginAt: 1, lastActivityAt: 1 })
+      .limit(100)
+      .lean();
 
     for (const as of staleAuthSessions) {
       const ended = new Date(as.lastActivityAt);
-      const duration = Math.max(1, Math.round((ended.getTime() - new Date(as.loginAt).getTime()) / 1000));
-      await db
-        .update(userSessions)
-        .set({
-          sessionStatus: 'Expired',
-          logoutReason: 'Idle Timeout',
-          logoutAt: ended,
-          sessionDurationSeconds: duration,
-          updatedAt: now,
-        })
-        .where(eq(userSessions.id, as.id));
+      const duration = Math.max(
+        1,
+        Math.round((ended.getTime() - new Date(as.loginAt).getTime()) / 1000)
+      );
+      await UserSession.updateOne(
+        { id: as.id },
+        {
+          $set: {
+            sessionStatus: 'Expired',
+            logoutReason: 'Idle Timeout',
+            logoutAt: ended,
+            sessionDurationSeconds: duration,
+            updatedAt: now,
+          },
+        }
+      );
 
-      await db
-        .update(loginHistory)
-        .set({
-          loginStatus: 'Expired',
-          logoutAt: ended,
-          sessionDurationSeconds: duration,
-          updatedAt: now,
-        })
-        .where(and(eq(loginHistory.sessionId, as.sessionId), eq(loginHistory.loginStatus, 'Active')));
+      await LoginHistory.updateMany(
+        { sessionId: as.sessionId, loginStatus: 'Active' },
+        {
+          $set: {
+            loginStatus: 'Expired',
+            logoutAt: ended,
+            sessionDurationSeconds: duration,
+            updatedAt: now,
+          },
+        }
+      );
     }
   } catch (err) {
     console.error('Session expiry sweep error:', err);
@@ -318,48 +332,49 @@ export async function upsertVisitorAndSession(params: {
   let isNewVisitor = false;
   let isNewSession = false;
 
-  const existingVisitorRows = await db
-    .select()
-    .from(websiteVisitors)
-    .where(eq(websiteVisitors.visitorId, visitorId))
-    .limit(1);
+  let existingVisitor = await WebsiteVisitor.findOne({ visitorId }).lean();
 
-  if (existingVisitorRows.length === 0) {
+  if (!existingVisitor) {
     isNewVisitor = true;
-    await db.insert(websiteVisitors).values({
-      visitorId,
-      userId: params.userId || null,
-      visitorType: params.userId ? 'Registered User' : 'Guest',
-      firstVisitAt: now,
-      lastVisitAt: now,
-      totalVisits: 1,
-      browserName: uaInfo.browserName,
-      operatingSystem: uaInfo.operatingSystem,
-      deviceType: uaInfo.deviceType,
-      referralSource,
-      isOnline: true,
-      lastHeartbeatAt: now,
-      createdAt: now,
-      updatedAt: now,
-    });
+    try {
+      const id = await getNextSequence('website_visitors');
+      const created = await WebsiteVisitor.create({
+        id,
+        visitorId,
+        userId: params.userId || null,
+        visitorType: params.userId ? 'Registered User' : 'Guest',
+        firstVisitAt: now,
+        lastVisitAt: now,
+        totalVisits: 1,
+        browserName: uaInfo.browserName,
+        operatingSystem: uaInfo.operatingSystem,
+        deviceType: uaInfo.deviceType,
+        referralSource,
+        isOnline: true,
+        lastHeartbeatAt: now,
+      });
+      existingVisitor = created.toObject();
+    } catch (err) {
+      if (isDuplicateKeyError(err)) {
+        isNewVisitor = false;
+        existingVisitor = await WebsiteVisitor.findOne({ visitorId }).lean();
+      } else {
+        throw err;
+      }
+    }
   }
 
   let sessionId = sanitizeVisitorId(params.sessionId);
-  let activeSession: typeof visitorSessions.$inferSelect | null = null;
+  let activeSession: IVisitorSession | null = null;
 
   if (sessionId) {
-    const existingSess = await db
-      .select()
-      .from(visitorSessions)
-      .where(and(eq(visitorSessions.sessionId, sessionId), eq(visitorSessions.visitorId, visitorId)))
-      .limit(1);
-
+    const existingSess = await VisitorSession.findOne({ sessionId, visitorId }).lean();
     if (
-      existingSess.length > 0 &&
-      existingSess[0].status === 'Active' &&
-      now.getTime() - new Date(existingSess[0].lastActivityAt).getTime() <= VISITOR_IDLE_EXPIRE_MS
+      existingSess &&
+      existingSess.status === 'Active' &&
+      now.getTime() - new Date(existingSess.lastActivityAt).getTime() <= VISITOR_IDLE_EXPIRE_MS
     ) {
-      activeSession = existingSess[0];
+      activeSession = existingSess;
     }
   }
 
@@ -368,20 +383,24 @@ export async function upsertVisitorAndSession(params: {
       activeSession.durationSeconds,
       Math.round((now.getTime() - new Date(activeSession.startedAt).getTime()) / 1000)
     );
-    await db
-      .update(visitorSessions)
-      .set({
-        lastActivityAt: now,
-        durationSeconds: duration,
-        ...(params.userId ? { userId: params.userId } : {}),
-        updatedAt: now,
-      })
-      .where(eq(visitorSessions.id, activeSession.id));
+    await VisitorSession.updateOne(
+      { id: activeSession.id },
+      {
+        $set: {
+          lastActivityAt: now,
+          durationSeconds: duration,
+          ...(params.userId ? { userId: params.userId } : {}),
+          updatedAt: now,
+        },
+      }
+    );
     sessionId = activeSession.sessionId;
   } else {
     isNewSession = true;
     sessionId = generateVisitorSessionId();
-    await db.insert(visitorSessions).values({
+    const id = await getNextSequence('visitor_sessions');
+    await VisitorSession.create({
+      id,
       sessionId,
       visitorId,
       userId: params.userId || null,
@@ -398,37 +417,35 @@ export async function upsertVisitorAndSession(params: {
       ipAddress: ip,
       userAgent: uaInfo.userAgent,
       pageViewsCount: 0,
-      createdAt: now,
-      updatedAt: now,
     });
   }
 
-  // Update visitor profile cleanly; increment totalVisits only on a new session for existing visitors
-  if (!isNewVisitor) {
-    const existing = existingVisitorRows[0];
-    await db
-      .update(websiteVisitors)
-      .set({
-        ...(params.userId ? { userId: params.userId, visitorType: 'Registered User' } : {}),
-        lastVisitAt: now,
-        lastHeartbeatAt: now,
-        isOnline: true,
-        lastSessionId: sessionId,
-        browserName: uaInfo.browserName,
-        operatingSystem: uaInfo.operatingSystem,
-        deviceType: uaInfo.deviceType,
-        ...(isNewSession ? { totalVisits: (existing.totalVisits || 1) + 1 } : {}),
-        ...(existing.referralSource === 'Direct' && referralSource !== 'Direct'
-          ? { referralSource }
-          : {}),
-        updatedAt: now,
-      })
-      .where(eq(websiteVisitors.id, existing.id));
+  if (!isNewVisitor && existingVisitor) {
+    await WebsiteVisitor.updateOne(
+      { id: existingVisitor.id },
+      {
+        $set: {
+          ...(params.userId ? { userId: params.userId, visitorType: 'Registered User' } : {}),
+          lastVisitAt: now,
+          lastHeartbeatAt: now,
+          isOnline: true,
+          lastSessionId: sessionId,
+          browserName: uaInfo.browserName,
+          operatingSystem: uaInfo.operatingSystem,
+          deviceType: uaInfo.deviceType,
+          ...(existingVisitor.referralSource === 'Direct' && referralSource !== 'Direct'
+            ? { referralSource }
+            : {}),
+          updatedAt: now,
+        },
+        ...(isNewSession ? { $inc: { totalVisits: 1 } } : {}),
+      }
+    );
   } else {
-    await db
-      .update(websiteVisitors)
-      .set({ lastSessionId: sessionId, updatedAt: now })
-      .where(eq(websiteVisitors.visitorId, visitorId));
+    await WebsiteVisitor.updateOne(
+      { visitorId },
+      { $set: { lastSessionId: sessionId, updatedAt: now } }
+    );
   }
 
   return { visitorId, sessionId, isNewVisitor, isNewSession };
@@ -456,7 +473,9 @@ export async function recordLoginHistory(params: {
     const cleanVisitorId = sanitizeVisitorId(params.visitorId);
     const cleanVisitorSessionId = sanitizeVisitorId(params.visitorSessionId);
 
-    await db.insert(loginHistory).values({
+    const id = await getNextSequence('login_history');
+    await LoginHistory.create({
+      id,
       userId: params.userId || null,
       visitorId: cleanVisitorId,
       userName: params.userName,
@@ -469,35 +488,36 @@ export async function recordLoginHistory(params: {
       ipAddress: ip,
       userAgent: ua,
       failureReason: params.failureReason || null,
-      createdAt: now,
-      updatedAt: now,
     });
 
-    // If login succeeded and visitorId exists, upgrade visitor profile to Registered User
     if (params.loginStatus === 'Active' && params.userId) {
       if (cleanVisitorId) {
-        await db
-          .update(websiteVisitors)
-          .set({
-            userId: params.userId,
-            visitorType: 'Registered User',
-            isOnline: true,
-            lastVisitAt: now,
-            lastHeartbeatAt: now,
-            updatedAt: now,
-          })
-          .where(eq(websiteVisitors.visitorId, cleanVisitorId));
+        await WebsiteVisitor.updateOne(
+          { visitorId: cleanVisitorId },
+          {
+            $set: {
+              userId: params.userId,
+              visitorType: 'Registered User',
+              isOnline: true,
+              lastVisitAt: now,
+              lastHeartbeatAt: now,
+              updatedAt: now,
+            },
+          }
+        );
       }
       if (cleanVisitorSessionId) {
-        await db
-          .update(visitorSessions)
-          .set({
-            userId: params.userId,
-            lastActivityAt: now,
-            status: 'Active',
-            updatedAt: now,
-          })
-          .where(eq(visitorSessions.sessionId, cleanVisitorSessionId));
+        await VisitorSession.updateOne(
+          { sessionId: cleanVisitorSessionId },
+          {
+            $set: {
+              userId: params.userId,
+              lastActivityAt: now,
+              status: 'Active',
+              updatedAt: now,
+            },
+          }
+        );
       }
     }
   } catch (err) {
@@ -518,83 +538,85 @@ export async function recordLogoutHistory(params: {
   try {
     const now = new Date();
     if (params.sessionId) {
-      const rows = await db
-        .select()
-        .from(loginHistory)
-        .where(and(eq(loginHistory.sessionId, params.sessionId), eq(loginHistory.loginStatus, 'Active')))
-        .orderBy(desc(loginHistory.loginAt))
-        .limit(1);
+      const lh = await LoginHistory.findOne({
+        sessionId: params.sessionId,
+        loginStatus: 'Active',
+      })
+        .sort({ loginAt: -1 })
+        .lean();
 
-      if (rows.length > 0) {
-        const lh = rows[0];
-        const duration = Math.max(1, Math.round((now.getTime() - new Date(lh.loginAt).getTime()) / 1000));
-        await db
-          .update(loginHistory)
-          .set({
-            loginStatus: params.status,
-            logoutAt: now,
-            sessionDurationSeconds: duration,
-            updatedAt: now,
-          })
-          .where(eq(loginHistory.id, lh.id));
+      if (lh) {
+        const duration = Math.max(
+          1,
+          Math.round((now.getTime() - new Date(lh.loginAt).getTime()) / 1000)
+        );
+        await LoginHistory.updateOne(
+          { id: lh.id },
+          {
+            $set: {
+              loginStatus: params.status,
+              logoutAt: now,
+              sessionDurationSeconds: duration,
+              updatedAt: now,
+            },
+          }
+        );
       }
     }
 
     const cleanVisitorSessionId = sanitizeVisitorId(params.visitorSessionId);
     if (cleanVisitorSessionId) {
-      const vsRows = await db
-        .select()
-        .from(visitorSessions)
-        .where(eq(visitorSessions.sessionId, cleanVisitorSessionId))
-        .limit(1);
+      const vs = await VisitorSession.findOne({ sessionId: cleanVisitorSessionId }).lean();
 
-      if (vsRows.length > 0 && vsRows[0].status === 'Active') {
-        const vs = vsRows[0];
-        const duration = Math.max(1, Math.round((now.getTime() - new Date(vs.startedAt).getTime()) / 1000));
-        await db
-          .update(visitorSessions)
-          .set({
-            status: params.status,
-            endReason: params.reason,
-            endedAt: now,
-            lastActivityAt: now,
-            durationSeconds: duration,
-            updatedAt: now,
-          })
-          .where(eq(visitorSessions.id, vs.id));
+      if (vs && vs.status === 'Active') {
+        const duration = Math.max(
+          1,
+          Math.round((now.getTime() - new Date(vs.startedAt).getTime()) / 1000)
+        );
+        await VisitorSession.updateOne(
+          { id: vs.id },
+          {
+            $set: {
+              status: params.status,
+              endReason: params.reason,
+              endedAt: now,
+              lastActivityAt: now,
+              durationSeconds: duration,
+              updatedAt: now,
+            },
+          }
+        );
 
-        // Close open page visit rows for this session
-        const openPages = await db
-          .select({ id: pageVisitLogs.id, visitedAt: pageVisitLogs.visitedAt })
-          .from(pageVisitLogs)
-          .where(and(eq(pageVisitLogs.sessionId, cleanVisitorSessionId), sql`${pageVisitLogs.exitedAt} IS NULL`))
-          .limit(10);
+        const openPages = await PageVisitLog.find({
+          sessionId: cleanVisitorSessionId,
+          exitedAt: null,
+        })
+          .select({ id: 1, visitedAt: 1 })
+          .limit(10)
+          .lean();
 
         for (const pv of openPages) {
-          const spent = Math.max(1, Math.round((now.getTime() - new Date(pv.visitedAt).getTime()) / 1000));
-          await db
-            .update(pageVisitLogs)
-            .set({ exitedAt: now, timeSpentSeconds: Math.min(spent, 3600) })
-            .where(eq(pageVisitLogs.id, pv.id));
+          const spent = Math.max(
+            1,
+            Math.round((now.getTime() - new Date(pv.visitedAt).getTime()) / 1000)
+          );
+          await PageVisitLog.updateOne(
+            { id: pv.id },
+            { $set: { exitedAt: now, timeSpentSeconds: Math.min(spent, 3600) } }
+          );
         }
 
-        const otherActive = await db
-          .select({ id: visitorSessions.id })
-          .from(visitorSessions)
-          .where(
-            and(
-              eq(visitorSessions.visitorId, vs.visitorId),
-              eq(visitorSessions.status, 'Active'),
-              ne(visitorSessions.id, vs.id)
-            )
-          )
-          .limit(1);
+        const otherActive = await VisitorSession.exists({
+          visitorId: vs.visitorId,
+          status: 'Active',
+          id: { $ne: vs.id },
+        });
 
-        if (otherActive.length === 0) {
-          await db
-            .update(websiteVisitors)
-            .set({ isOnline: false, updatedAt: now })
-            .where(eq(websiteVisitors.visitorId, vs.visitorId));
+        if (!otherActive) {
+          await WebsiteVisitor.updateOne(
+            { visitorId: vs.visitorId },
+            { $set: { isOnline: false, updatedAt: now } }
+          );
         }
       }
     }
@@ -622,7 +644,9 @@ export async function trackCrmAction(params: {
   if (!params.userId) return;
   try {
     const cleanMeta = params.metadata ? JSON.stringify(sanitizeMetadata(params.metadata)) : null;
-    await db.insert(userActivityLogs).values({
+    const id = await getNextSequence('user_activity_logs');
+    await UserActivityLog.create({
+      id,
       userId: params.userId,
       visitorId: sanitizeVisitorId(params.visitorId),
       sessionId: params.sessionId || null,
@@ -631,7 +655,11 @@ export async function trackCrmAction(params: {
       pagePath: params.pagePath.slice(0, 200),
       actionName: params.actionName.slice(0, 300),
       recordType: params.recordType || null,
-      recordId: params.recordId !== undefined && params.recordId !== null ? String(params.recordId) : null,
+      recordId:
+        params.recordId !== undefined && params.recordId !== null
+          ? String(params.recordId)
+          : null,
+      eventTimestamp: new Date(),
       result: params.result || 'Success',
       metadata: cleanMeta,
     });

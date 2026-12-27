@@ -1,0 +1,109 @@
+{
+  "entities": {
+    "UserPreference": {
+      "title": "UserPreference",
+      "description": "Per-user workspace preferences synced across devices via Firestore when signed in with Firebase Auth.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "defaultTab": {
+          "type": "string",
+          "description": "Preferred landing CRM tab.",
+          "enum": [
+            "dashboard",
+            "leads",
+            "visits",
+            "enquiries",
+            "quotations",
+            "followups",
+            "calls",
+            "reports"
+          ],
+          "maxLength": 32
+        },
+        "compactDensity": {
+          "type": "boolean",
+          "description": "Whether table density is compact."
+        },
+        "notificationsEnabled": {
+          "type": "boolean",
+          "description": "Whether in-app reminders are enabled."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last preference update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "defaultTab",
+        "compactDensity",
+        "notificationsEnabled",
+        "updatedAt"
+      ]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Trusted admin identity marker documents managed exclusively outside client SDKs.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when admin privilege was granted."
+        }
+      },
+      "required": [
+        "uid",
+        "grantedAt"
+      ]
+    },
+    "ConnectionCheck": {
+      "title": "ConnectionCheck",
+      "description": "Internal startup connectivity probe path (client reads/writes denied; triggers offline vs permission check).",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Probe status marker.",
+          "maxLength": 32
+        }
+      },
+      "required": [
+        "status"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": {
+        "$ref": "#/entities/UserPreference"
+      },
+      "description": "Private workspace preferences owned strictly by the authenticated user."
+    },
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminRegistry"
+      },
+      "description": "Server/console-managed admin registry used by security rules for zero-trust role checks."
+    },
+    "/test/{docId}": {
+      "schema": {
+        "$ref": "#/entities/ConnectionCheck"
+      },
+      "description": "Connectivity verification path used by startup testConnection()."
+    }
+  }
+}

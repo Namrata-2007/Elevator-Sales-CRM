@@ -1,16 +1,15 @@
 import express, { Request, Response } from 'express';
 import { z } from 'zod';
-import { db } from '../db/index.ts';
+import { cleanDoc, escapeRegex, getNextSequence } from '../db/index.ts';
 import {
-  users,
-  websiteVisitors,
-  visitorSessions,
-  pageVisitLogs,
-  loginHistory,
-  userActivityLogs,
-  userSessions,
+  User,
+  WebsiteVisitor,
+  VisitorSession,
+  PageVisitLog,
+  LoginHistory,
+  UserActivityLog,
+  UserSession,
 } from '../db/schema.ts';
-import { eq, and, desc, sql, gte, lte, or, ilike, inArray } from 'drizzle-orm';
 import { requireAuth, requireRole, AuthRequest } from '../middleware/auth.ts';
 import {
   expireStaleSessions,
@@ -55,14 +54,19 @@ const heartbeatSchema = z.object({
 
 function setTrackingCookies(req: Request, res: Response, visitorId: string, sessionId: string) {
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const flags = isHttps ? 'Path=/; HttpOnly; SameSite=None; Secure; Partitioned' : 'Path=/; HttpOnly; SameSite=Lax';
+  const flags = isHttps
+    ? 'Path=/; HttpOnly; SameSite=None; Secure; Partitioned'
+    : 'Path=/; HttpOnly; SameSite=Lax';
   res.setHeader('Set-Cookie', [
     `crm_vid=${encodeURIComponent(visitorId)}; Max-Age=31536000; ${flags}`,
     `crm_vsid=${encodeURIComponent(sessionId)}; Max-Age=86400; ${flags}`,
   ]);
 }
 
-function getIdsFromRequest(req: Request, body: any): { visitorId: string | null; sessionId: string | null } {
+function getIdsFromRequest(
+  req: Request,
+  body: any
+): { visitorId: string | null; sessionId: string | null } {
   const cookies = parseCookieHeader(req.headers.cookie);
   const visitorId =
     sanitizeVisitorId(body?.visitorId) ||
@@ -78,6 +82,24 @@ function getIdsFromRequest(req: Request, body: any): { visitorId: string | null;
 function escapeCsvCell(value: unknown): string {
   const str = String(value ?? '');
   return `"${str.replace(/"/g, '""')}"`;
+}
+
+async function getUserMapByIds(
+  ids: Array<number | null | undefined>
+): Promise<Map<number, { name: string; email: string; role: string }>> {
+  const uniqueIds = Array.from(
+    new Set(ids.filter((id): id is number => typeof id === 'number' && Number.isFinite(id)))
+  );
+  const map = new Map<number, { name: string; email: string; role: string }>();
+  if (uniqueIds.length === 0) return map;
+
+  const docs = await User.find({ id: { $in: uniqueIds } })
+    .select({ id: 1, name: 1, email: 1, role: 1, _id: 0 })
+    .lean();
+  for (const u of docs) {
+    map.set(u.id, { name: u.name, email: u.email, role: u.role });
+  }
+  return map;
 }
 
 // Background sweep every 60s so closed tabs automatically go offline
@@ -131,7 +153,6 @@ analyticsRouter.post('/tracking/page-view', async (req: Request, res: Response) 
     const { visitorId: reqVid, sessionId: reqSid } = getIdsFromRequest(req, parsed.data);
     const userId = await resolveOptionalUserId(req);
 
-    // Ensure valid visitor & session rows exist before inserting FK page visit
     const { visitorId, sessionId } = await upsertVisitorAndSession({
       visitorId: reqVid,
       sessionId: reqSid,
@@ -145,16 +166,10 @@ analyticsRouter.post('/tracking/page-view', async (req: Request, res: Response) 
     const pageUrl = parsed.data.pageUrl.slice(0, 200);
     const pageName = parsed.data.pageName.slice(0, 120);
 
-    // Deduplicate rapid repeated page-view events (e.g., StrictMode double-mount or quick re-click)
-    const latestRows = await db
-      .select()
-      .from(pageVisitLogs)
-      .where(eq(pageVisitLogs.sessionId, sessionId))
-      .orderBy(desc(pageVisitLogs.visitedAt))
-      .limit(1);
+    // Deduplicate rapid repeated page-view events
+    const prev = await PageVisitLog.findOne({ sessionId }).sort({ visitedAt: -1 }).lean();
 
-    if (latestRows.length > 0) {
-      const prev = latestRows[0];
+    if (prev) {
       const elapsedMs = now.getTime() - new Date(prev.visitedAt).getTime();
       if (prev.pageUrl === pageUrl && elapsedMs < 3000) {
         setTrackingCookies(req, res, visitorId, sessionId);
@@ -166,48 +181,46 @@ analyticsRouter.post('/tracking/page-view', async (req: Request, res: Response) 
         });
       }
 
-      // Close previous page visit with real elapsed duration
       if (!prev.exitedAt) {
         const spent = Math.max(1, Math.min(Math.round(elapsedMs / 1000), 3600));
-        await db
-          .update(pageVisitLogs)
-          .set({ exitedAt: now, timeSpentSeconds: spent })
-          .where(eq(pageVisitLogs.id, prev.id));
+        await PageVisitLog.updateOne(
+          { id: prev.id },
+          { $set: { exitedAt: now, timeSpentSeconds: spent } }
+        );
       }
     }
 
     const cleanRef = sanitizeReferral(parsed.data.referrerUrl, req.headers.host as string);
+    const newId = await getNextSequence('page_visit_logs');
+    await PageVisitLog.create({
+      id: newId,
+      visitorId,
+      sessionId,
+      userId,
+      pageName,
+      pageUrl,
+      visitedAt: now,
+      timeSpentSeconds: 0,
+      referrerUrl: cleanRef,
+    });
 
-    const [created] = await db
-      .insert(pageVisitLogs)
-      .values({
-        visitorId,
-        sessionId,
-        userId,
-        pageName,
-        pageUrl,
-        visitedAt: now,
-        timeSpentSeconds: 0,
-        referrerUrl: cleanRef,
-        createdAt: now,
-      })
-      .returning({ id: pageVisitLogs.id });
-
-    await db
-      .update(visitorSessions)
-      .set({
-        pageViewsCount: sql`${visitorSessions.pageViewsCount} + 1`,
-        lastActivityAt: now,
-        ...(userId ? { userId } : {}),
-        updatedAt: now,
-      })
-      .where(eq(visitorSessions.sessionId, sessionId));
+    await VisitorSession.updateOne(
+      { sessionId },
+      {
+        $inc: { pageViewsCount: 1 },
+        $set: {
+          lastActivityAt: now,
+          ...(userId ? { userId } : {}),
+          updatedAt: now,
+        },
+      }
+    );
 
     setTrackingCookies(req, res, visitorId, sessionId);
     res.json({
       visitorId,
       sessionId,
-      pageViewId: created.id,
+      pageViewId: newId,
       deduplicated: false,
     });
   } catch (err: any) {
@@ -227,39 +240,36 @@ analyticsRouter.post('/tracking/page-leave', async (req: Request, res: Response)
     const now = new Date();
 
     if (parsed.data.pageViewId) {
-      const [pv] = await db
-        .select()
-        .from(pageVisitLogs)
-        .where(eq(pageVisitLogs.id, parsed.data.pageViewId))
-        .limit(1);
-
+      const pv = await PageVisitLog.findOne({ id: parsed.data.pageViewId }).lean();
       if (pv && (!sessionId || pv.sessionId === sessionId)) {
-        const computed = Math.max(0, Math.round((now.getTime() - new Date(pv.visitedAt).getTime()) / 1000));
+        const computed = Math.max(
+          0,
+          Math.round((now.getTime() - new Date(pv.visitedAt).getTime()) / 1000)
+        );
         const spent = Math.min(Math.max(computed, parsed.data.timeSpentSeconds || 0), 7200);
-        await db
-          .update(pageVisitLogs)
-          .set({ exitedAt: now, timeSpentSeconds: spent })
-          .where(eq(pageVisitLogs.id, pv.id));
+        await PageVisitLog.updateOne(
+          { id: pv.id },
+          { $set: { exitedAt: now, timeSpentSeconds: spent } }
+        );
       }
     }
 
     if (sessionId) {
-      const [vs] = await db
-        .select()
-        .from(visitorSessions)
-        .where(eq(visitorSessions.sessionId, sessionId))
-        .limit(1);
+      const vs = await VisitorSession.findOne({ sessionId }).lean();
       if (vs && vs.status === 'Active') {
-        const duration = Math.max(vs.durationSeconds, Math.round((now.getTime() - new Date(vs.startedAt).getTime()) / 1000));
-        await db
-          .update(visitorSessions)
-          .set({ lastActivityAt: now, durationSeconds: duration, updatedAt: now })
-          .where(eq(visitorSessions.id, vs.id));
+        const duration = Math.max(
+          vs.durationSeconds,
+          Math.round((now.getTime() - new Date(vs.startedAt).getTime()) / 1000)
+        );
+        await VisitorSession.updateOne(
+          { id: vs.id },
+          { $set: { lastActivityAt: now, durationSeconds: duration, updatedAt: now } }
+        );
       }
     }
 
     res.json({ success: true });
-  } catch (err: any) {
+  } catch {
     res.status(500).json({ error: 'Failed to update page duration' });
   }
 });
@@ -280,56 +290,55 @@ analyticsRouter.post('/tracking/heartbeat', async (req: Request, res: Response) 
     const userId = await resolveOptionalUserId(req);
     const now = new Date();
 
-    const [vs] = await db
-      .select()
-      .from(visitorSessions)
-      .where(and(eq(visitorSessions.sessionId, sessionId), eq(visitorSessions.visitorId, visitorId)))
-      .limit(1);
-
+    const vs = await VisitorSession.findOne({ sessionId, visitorId }).lean();
     if (!vs) {
       return res.json({ status: 'missing' });
     }
 
-    const duration = Math.max(vs.durationSeconds, Math.round((now.getTime() - new Date(vs.startedAt).getTime()) / 1000));
+    const duration = Math.max(
+      vs.durationSeconds,
+      Math.round((now.getTime() - new Date(vs.startedAt).getTime()) / 1000)
+    );
     const addedActive = Math.min(Math.max(parsed.data.activeSeconds || 0, 0), 60);
 
-    await db
-      .update(visitorSessions)
-      .set({
-        status: 'Active',
-        endedAt: null,
-        lastActivityAt: now,
-        durationSeconds: duration,
-        activeSeconds: vs.activeSeconds + addedActive,
-        ...(userId ? { userId } : {}),
-        updatedAt: now,
-      })
-      .where(eq(visitorSessions.id, vs.id));
+    await VisitorSession.updateOne(
+      { id: vs.id },
+      {
+        $set: {
+          status: 'Active',
+          endedAt: null,
+          lastActivityAt: now,
+          durationSeconds: duration,
+          activeSeconds: vs.activeSeconds + addedActive,
+          ...(userId ? { userId } : {}),
+          updatedAt: now,
+        },
+      }
+    );
 
-    await db
-      .update(websiteVisitors)
-      .set({
-        isOnline: true,
-        lastHeartbeatAt: now,
-        lastVisitAt: now,
-        ...(userId ? { userId, visitorType: 'Registered User' } : {}),
-        updatedAt: now,
-      })
-      .where(eq(websiteVisitors.visitorId, visitorId));
+    await WebsiteVisitor.updateOne(
+      { visitorId },
+      {
+        $set: {
+          isOnline: true,
+          lastHeartbeatAt: now,
+          lastVisitAt: now,
+          ...(userId ? { userId, visitorType: 'Registered User' } : {}),
+          updatedAt: now,
+        },
+      }
+    );
 
-    // Keep current open page visit duration ticking up accurately
     if (parsed.data.pageViewId) {
-      const [pv] = await db
-        .select({ id: pageVisitLogs.id, visitedAt: pageVisitLogs.visitedAt, sessionId: pageVisitLogs.sessionId })
-        .from(pageVisitLogs)
-        .where(eq(pageVisitLogs.id, parsed.data.pageViewId))
-        .limit(1);
+      const pv = await PageVisitLog.findOne({ id: parsed.data.pageViewId })
+        .select({ id: 1, visitedAt: 1, sessionId: 1 })
+        .lean();
       if (pv && pv.sessionId === sessionId) {
-        const spent = Math.max(1, Math.min(Math.round((now.getTime() - new Date(pv.visitedAt).getTime()) / 1000), 7200));
-        await db
-          .update(pageVisitLogs)
-          .set({ timeSpentSeconds: spent })
-          .where(eq(pageVisitLogs.id, pv.id));
+        const spent = Math.max(
+          1,
+          Math.min(Math.round((now.getTime() - new Date(pv.visitedAt).getTime()) / 1000), 7200)
+        );
+        await PageVisitLog.updateOne({ id: pv.id }, { $set: { timeSpentSeconds: spent } });
       }
     }
 
@@ -345,20 +354,13 @@ analyticsRouter.get('/tracking/my-activity', requireAuth, async (req: AuthReques
   try {
     const uid = req.user!.id;
     const [logs, logins] = await Promise.all([
-      db
-        .select()
-        .from(userActivityLogs)
-        .where(eq(userActivityLogs.userId, uid))
-        .orderBy(desc(userActivityLogs.eventTimestamp))
-        .limit(50),
-      db
-        .select()
-        .from(loginHistory)
-        .where(eq(loginHistory.userId, uid))
-        .orderBy(desc(loginHistory.loginAt))
-        .limit(20),
+      UserActivityLog.find({ userId: uid }).sort({ eventTimestamp: -1 }).limit(50).lean(),
+      LoginHistory.find({ userId: uid }).sort({ loginAt: -1 }).limit(20).lean(),
     ]);
-    res.json({ activities: logs, loginHistory: logins });
+    res.json({
+      activities: logs.map((l) => cleanDoc(l)),
+      loginHistory: logins.map((l) => cleanDoc(l)),
+    });
   } catch {
     res.status(500).json({ error: 'Failed to load your activity history' });
   }
@@ -368,746 +370,799 @@ analyticsRouter.get('/tracking/my-activity', requireAuth, async (req: AuthReques
 // ADMIN-ONLY VISITOR ANALYTICS & MANAGEMENT ENDPOINTS
 // ====================================================================
 
-analyticsRouter.get('/analytics/overview', requireAuth, requireRole(['admin']), async (req: AuthRequest, res: Response) => {
-  try {
-    await expireStaleSessions(true);
+analyticsRouter.get(
+  '/analytics/overview',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      await expireStaleSessions(true);
 
-    const range = String(req.query.range || '30d');
-    const startDateStr = req.query.startDate ? String(req.query.startDate) : null;
-    const endDateStr = req.query.endDate ? String(req.query.endDate) : null;
+      const range = String(req.query.range || '30d');
+      const startDateStr = req.query.startDate ? String(req.query.startDate) : null;
+      const endDateStr = req.query.endDate ? String(req.query.endDate) : null;
 
-    const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
+      const now = new Date();
+      const todayStart = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0)
+      );
+      const todayEnd = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 23, 59, 59, 999)
+      );
 
-    let startFilter: Date | null = null;
-    let endFilter: Date | null = null;
+      let startFilter: Date | null = null;
+      let endFilter: Date | null = null;
 
-    if (startDateStr) {
-      const d = new Date(`${startDateStr}T00:00:00.000Z`);
-      if (!isNaN(d.getTime())) startFilter = d;
-    } else if (range === '7d') {
-      startFilter = new Date(now.getTime() - 7 * 86400_000);
-    } else if (range === '30d') {
-      startFilter = new Date(now.getTime() - 30 * 86400_000);
-    } else if (range === '90d') {
-      startFilter = new Date(now.getTime() - 90 * 86400_000);
+      if (startDateStr) {
+        const d = new Date(`${startDateStr}T00:00:00.000Z`);
+        if (!isNaN(d.getTime())) startFilter = d;
+      } else if (range === '7d') {
+        startFilter = new Date(now.getTime() - 7 * 86400_000);
+      } else if (range === '30d') {
+        startFilter = new Date(now.getTime() - 30 * 86400_000);
+      } else if (range === '90d') {
+        startFilter = new Date(now.getTime() - 90 * 86400_000);
+      }
+
+      if (endDateStr) {
+        const d = new Date(`${endDateStr}T23:59:59.999Z`);
+        if (!isNaN(d.getTime())) endFilter = d;
+      }
+
+      const sessionMatch: Record<string, any> = {};
+      if (startFilter || endFilter) {
+        sessionMatch.startedAt = {};
+        if (startFilter) sessionMatch.startedAt.$gte = startFilter;
+        if (endFilter) sessionMatch.startedAt.$lte = endFilter;
+      }
+
+      const pageMatch: Record<string, any> = {};
+      if (startFilter || endFilter) {
+        pageMatch.visitedAt = {};
+        if (startFilter) pageMatch.visitedAt.$gte = startFilter;
+        if (endFilter) pageMatch.visitedAt.$lte = endFilter;
+      }
+
+      const [
+        totalVisitors,
+        registeredVisitors,
+        guestVisitors,
+        onlineVisitors,
+        totalRegisteredUsers,
+        onlineUserIds,
+        activeTodayUserIds,
+        sessionAgg,
+        pageAgg,
+        totalLogins,
+        failedLogins,
+        mostVisitedPagesRaw,
+        dailyRaw,
+        weeklyRaw,
+        monthlyRaw,
+        deviceBreakdown,
+        browserBreakdown,
+        osBreakdown,
+        referralBreakdown,
+        onlineVisitorsDocs,
+        recentActivityDocs,
+      ] = await Promise.all([
+        WebsiteVisitor.countDocuments({}),
+        WebsiteVisitor.countDocuments({ visitorType: 'Registered User' }),
+        WebsiteVisitor.countDocuments({ visitorType: 'Guest' }),
+        WebsiteVisitor.countDocuments({ isOnline: true }),
+        User.countDocuments({}),
+        UserSession.distinct('userId', { sessionStatus: 'Active' }),
+        VisitorSession.distinct('userId', {
+          userId: { $ne: null },
+          lastActivityAt: { $gte: todayStart, $lte: todayEnd },
+        }),
+        VisitorSession.aggregate([
+          { $match: sessionMatch },
+          {
+            $group: {
+              _id: null,
+              totalSessions: { $sum: 1 },
+              avgDurationSec: { $avg: '$durationSeconds' },
+              activeSessionsNow: {
+                $sum: { $cond: [{ $eq: ['$status', 'Active'] }, 1, 0] },
+              },
+            },
+          },
+        ]),
+        PageVisitLog.aggregate([
+          { $match: pageMatch },
+          {
+            $group: {
+              _id: null,
+              totalPageViews: { $sum: 1 },
+              avgTimeOnPageSec: { $avg: '$timeSpentSeconds' },
+            },
+          },
+        ]),
+        LoginHistory.countDocuments({ loginStatus: { $ne: 'Failed' } }),
+        LoginHistory.countDocuments({ loginStatus: 'Failed' }),
+        PageVisitLog.aggregate([
+          { $match: pageMatch },
+          {
+            $group: {
+              _id: { pageName: '$pageName', pageUrl: '$pageUrl' },
+              views: { $sum: 1 },
+              uniqueVisitorsSet: { $addToSet: '$visitorId' },
+              avgTimeSpentSeconds: { $avg: '$timeSpentSeconds' },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              pageName: '$_id.pageName',
+              pageUrl: '$_id.pageUrl',
+              views: 1,
+              uniqueVisitors: { $size: '$uniqueVisitorsSet' },
+              avgTimeSpentSeconds: { $round: [{ $ifNull: ['$avgTimeSpentSeconds', 0] }, 0] },
+            },
+          },
+          { $sort: { views: -1 } },
+          { $limit: 10 },
+        ]),
+        VisitorSession.aggregate([
+          { $match: { startedAt: { $gte: new Date(now.getTime() - 30 * 86400_000) } } },
+          {
+            $group: {
+              _id: { $dateToString: { format: '%Y-%m-%d', date: '$startedAt' } },
+              visitorsSet: { $addToSet: '$visitorId' },
+              sessions: { $sum: 1 },
+              pageViews: { $sum: '$pageViewsCount' },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              label: '$_id',
+              visitors: { $size: '$visitorsSet' },
+              sessions: 1,
+              pageViews: 1,
+            },
+          },
+          { $sort: { label: 1 } },
+        ]),
+        VisitorSession.aggregate([
+          { $match: { startedAt: { $gte: new Date(now.getTime() - 84 * 86400_000) } } },
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: '%Y-%m-%d',
+                  date: { $dateTrunc: { date: '$startedAt', unit: 'week' } },
+                },
+              },
+              visitorsSet: { $addToSet: '$visitorId' },
+              sessions: { $sum: 1 },
+              pageViews: { $sum: '$pageViewsCount' },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              label: '$_id',
+              visitors: { $size: '$visitorsSet' },
+              sessions: 1,
+              pageViews: 1,
+            },
+          },
+          { $sort: { label: 1 } },
+        ]),
+        VisitorSession.aggregate([
+          { $match: { startedAt: { $gte: new Date(now.getTime() - 365 * 86400_000) } } },
+          {
+            $group: {
+              _id: { $dateToString: { format: '%Y-%m', date: '$startedAt' } },
+              visitorsSet: { $addToSet: '$visitorId' },
+              sessions: { $sum: 1 },
+              pageViews: { $sum: '$pageViewsCount' },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              label: '$_id',
+              visitors: { $size: '$visitorsSet' },
+              sessions: 1,
+              pageViews: 1,
+            },
+          },
+          { $sort: { label: 1 } },
+        ]),
+        WebsiteVisitor.aggregate([
+          { $group: { _id: '$deviceType', value: { $sum: 1 } } },
+          { $project: { _id: 0, name: { $ifNull: ['$_id', 'Desktop'] }, value: 1 } },
+          { $sort: { value: -1 } },
+        ]),
+        WebsiteVisitor.aggregate([
+          { $group: { _id: '$browserName', value: { $sum: 1 } } },
+          { $project: { _id: 0, name: { $ifNull: ['$_id', 'Unknown'] }, value: 1 } },
+          { $sort: { value: -1 } },
+          { $limit: 8 },
+        ]),
+        WebsiteVisitor.aggregate([
+          { $group: { _id: '$operatingSystem', value: { $sum: 1 } } },
+          { $project: { _id: 0, name: { $ifNull: ['$_id', 'Unknown'] }, value: 1 } },
+          { $sort: { value: -1 } },
+          { $limit: 8 },
+        ]),
+        WebsiteVisitor.aggregate([
+          { $group: { _id: '$referralSource', value: { $sum: 1 } } },
+          { $project: { _id: 0, name: { $ifNull: ['$_id', 'Direct'] }, value: 1 } },
+          { $sort: { value: -1 } },
+          { $limit: 8 },
+        ]),
+        WebsiteVisitor.find({ isOnline: true }).sort({ lastHeartbeatAt: -1 }).limit(20).lean(),
+        UserActivityLog.find({}).sort({ eventTimestamp: -1 }).limit(12).lean(),
+      ]);
+
+      const userMap = await getUserMapByIds([
+        ...onlineVisitorsDocs.map((v) => v.userId),
+        ...recentActivityDocs.map((a) => a.userId),
+      ]);
+
+      const sessionStats = sessionAgg[0] || {
+        totalSessions: 0,
+        avgDurationSec: 0,
+        activeSessionsNow: 0,
+      };
+      const pageStats = pageAgg[0] || { totalPageViews: 0, avgTimeOnPageSec: 0 };
+
+      res.json({
+        kpis: {
+          totalVisitors,
+          registeredVisitors,
+          totalRegisteredUsers,
+          guestVisitors,
+          onlineVisitors,
+          onlineUsers: onlineUserIds.length,
+          activeUsersToday: activeTodayUserIds.length,
+          totalSessions: sessionStats.totalSessions || 0,
+          activeSessionsNow: sessionStats.activeSessionsNow || 0,
+          avgSessionDurationSeconds: Math.round(sessionStats.avgDurationSec || 0),
+          totalPageViews: pageStats.totalPageViews || 0,
+          avgTimeOnPageSeconds: Math.round(pageStats.avgTimeOnPageSec || 0),
+          totalLogins,
+          failedLogins,
+        },
+        mostVisitedPages: mostVisitedPagesRaw,
+        dailyTraffic: dailyRaw,
+        weeklyTraffic: weeklyRaw,
+        monthlyTraffic: monthlyRaw,
+        deviceBreakdown,
+        browserBreakdown,
+        osBreakdown,
+        referralBreakdown,
+        onlineList: onlineVisitorsDocs.map((v) => {
+          const u = v.userId ? userMap.get(v.userId) : undefined;
+          return {
+            visitorId: v.visitorId,
+            visitorType: v.visitorType,
+            userId: v.userId,
+            userName: u?.name || null,
+            email: u?.email || null,
+            role: u?.role || null,
+            deviceType: v.deviceType,
+            browserName: v.browserName,
+            operatingSystem: v.operatingSystem,
+            lastHeartbeatAt: v.lastHeartbeatAt,
+            lastSessionId: v.lastSessionId,
+          };
+        }),
+        recentActivities: recentActivityDocs.map((a) => {
+          const u = a.userId ? userMap.get(a.userId) : undefined;
+          return {
+            id: a.id,
+            eventType: a.eventType,
+            moduleName: a.moduleName,
+            actionName: a.actionName,
+            recordType: a.recordType,
+            recordId: a.recordId,
+            result: a.result,
+            eventTimestamp: a.eventTimestamp,
+            userName: u?.name || null,
+            userRole: u?.role || null,
+          };
+        }),
+      });
+    } catch (err: any) {
+      console.error('Analytics overview error:', err);
+      res.status(500).json({ error: 'Failed to load analytics overview' });
     }
-
-    if (endDateStr) {
-      const d = new Date(`${endDateStr}T23:59:59.999Z`);
-      if (!isNaN(d.getTime())) endFilter = d;
-    }
-
-    const sessionConds = [];
-    if (startFilter) sessionConds.push(gte(visitorSessions.startedAt, startFilter));
-    if (endFilter) sessionConds.push(lte(visitorSessions.startedAt, endFilter));
-    const sessionWhere = sessionConds.length ? and(...sessionConds) : undefined;
-
-    const pageConds = [];
-    if (startFilter) pageConds.push(gte(pageVisitLogs.visitedAt, startFilter));
-    if (endFilter) pageConds.push(lte(pageVisitLogs.visitedAt, endFilter));
-    const pageWhere = pageConds.length ? and(...pageConds) : undefined;
-
-    // 1. Core Summary KPIs (real DB records)
-    const [visitorTotals] = await db
-      .select({
-        totalVisitors: sql<number>`count(*)::int`,
-        registeredVisitors: sql<number>`count(*) filter (where ${websiteVisitors.visitorType} = 'Registered User')::int`,
-        guestVisitors: sql<number>`count(*) filter (where ${websiteVisitors.visitorType} = 'Guest')::int`,
-        onlineVisitors: sql<number>`count(*) filter (where ${websiteVisitors.isOnline} = true)::int`,
-      })
-      .from(websiteVisitors);
-
-    const [registeredUsersCount] = await db.select({ count: sql<number>`count(*)::int` }).from(users);
-
-    const [onlineUsersNow] = await db
-      .select({ count: sql<number>`count(distinct ${userSessions.userId})::int` })
-      .from(userSessions)
-      .where(eq(userSessions.sessionStatus, 'Active'));
-
-    const [activeUsersToday] = await db
-      .select({ count: sql<number>`count(distinct ${visitorSessions.userId})::int` })
-      .from(visitorSessions)
-      .where(and(sql`${visitorSessions.userId} IS NOT NULL`, sql`DATE(${visitorSessions.lastActivityAt}) = ${todayStr}::date`));
-
-    const [sessionStats] = await db
-      .select({
-        totalSessions: sql<number>`count(*)::int`,
-        avgDurationSec: sql<number>`coalesce(avg(${visitorSessions.durationSeconds}), 0)::float`,
-        activeSessionsNow: sql<number>`count(*) filter (where ${visitorSessions.status} = 'Active')::int`,
-      })
-      .from(visitorSessions)
-      .where(sessionWhere);
-
-    const [pageStats] = await db
-      .select({
-        totalPageViews: sql<number>`count(*)::int`,
-        avgTimeOnPageSec: sql<number>`coalesce(avg(${pageVisitLogs.timeSpentSeconds}), 0)::float`,
-      })
-      .from(pageVisitLogs)
-      .where(pageWhere);
-
-    const [loginStats] = await db
-      .select({
-        totalLogins: sql<number>`count(*) filter (where ${loginHistory.loginStatus} != 'Failed')::int`,
-        failedLogins: sql<number>`count(*) filter (where ${loginHistory.loginStatus} = 'Failed')::int`,
-      })
-      .from(loginHistory);
-
-    // 2. Most Visited Pages
-    const mostVisitedPages = await db
-      .select({
-        pageName: pageVisitLogs.pageName,
-        pageUrl: pageVisitLogs.pageUrl,
-        views: sql<number>`count(*)::int`,
-        uniqueVisitors: sql<number>`count(distinct ${pageVisitLogs.visitorId})::int`,
-        avgTimeSpentSeconds: sql<number>`round(coalesce(avg(${pageVisitLogs.timeSpentSeconds}), 0))::int`,
-      })
-      .from(pageVisitLogs)
-      .where(pageWhere)
-      .groupBy(pageVisitLogs.pageName, pageVisitLogs.pageUrl)
-      .orderBy(sql`count(*) desc`)
-      .limit(10);
-
-    // 3. Daily, Weekly, Monthly Traffic
-    const dailyRows = await db.execute(sql`
-      SELECT
-        to_char(date_trunc('day', started_at), 'YYYY-MM-DD') AS bucket,
-        count(distinct visitor_id)::int AS visitors,
-        count(*)::int AS sessions,
-        coalesce(sum(page_views_count), 0)::int AS page_views
-      FROM visitor_sessions
-      WHERE started_at >= NOW() - INTERVAL '30 days'
-      GROUP BY 1
-      ORDER BY 1 ASC
-    `);
-
-    const weeklyRows = await db.execute(sql`
-      SELECT
-        to_char(date_trunc('week', started_at), 'YYYY-MM-DD') AS bucket,
-        count(distinct visitor_id)::int AS visitors,
-        count(*)::int AS sessions,
-        coalesce(sum(page_views_count), 0)::int AS page_views
-      FROM visitor_sessions
-      WHERE started_at >= NOW() - INTERVAL '12 weeks'
-      GROUP BY 1
-      ORDER BY 1 ASC
-    `);
-
-    const monthlyRows = await db.execute(sql`
-      SELECT
-        to_char(date_trunc('month', started_at), 'YYYY-MM') AS bucket,
-        count(distinct visitor_id)::int AS visitors,
-        count(*)::int AS sessions,
-        coalesce(sum(page_views_count), 0)::int AS page_views
-      FROM visitor_sessions
-      WHERE started_at >= NOW() - INTERVAL '12 months'
-      GROUP BY 1
-      ORDER BY 1 ASC
-    `);
-
-    // 4. Device, Browser, OS, Referral Breakdowns
-    const deviceBreakdown = await db
-      .select({
-        name: websiteVisitors.deviceType,
-        value: sql<number>`count(*)::int`,
-      })
-      .from(websiteVisitors)
-      .groupBy(websiteVisitors.deviceType)
-      .orderBy(sql`count(*) desc`);
-
-    const browserBreakdown = await db
-      .select({
-        name: websiteVisitors.browserName,
-        value: sql<number>`count(*)::int`,
-      })
-      .from(websiteVisitors)
-      .groupBy(websiteVisitors.browserName)
-      .orderBy(sql`count(*) desc`)
-      .limit(8);
-
-    const osBreakdown = await db
-      .select({
-        name: websiteVisitors.operatingSystem,
-        value: sql<number>`count(*)::int`,
-      })
-      .from(websiteVisitors)
-      .groupBy(websiteVisitors.operatingSystem)
-      .orderBy(sql`count(*) desc`)
-      .limit(8);
-
-    const referralBreakdown = await db
-      .select({
-        name: websiteVisitors.referralSource,
-        value: sql<number>`count(*)::int`,
-      })
-      .from(websiteVisitors)
-      .groupBy(websiteVisitors.referralSource)
-      .orderBy(sql`count(*) desc`)
-      .limit(8);
-
-    // 5. Currently Online Visitors & Users
-    const onlineList = await db
-      .select({
-        visitorId: websiteVisitors.visitorId,
-        visitorType: websiteVisitors.visitorType,
-        userId: websiteVisitors.userId,
-        userName: users.name,
-        email: users.email,
-        role: users.role,
-        deviceType: websiteVisitors.deviceType,
-        browserName: websiteVisitors.browserName,
-        operatingSystem: websiteVisitors.operatingSystem,
-        lastHeartbeatAt: websiteVisitors.lastHeartbeatAt,
-        lastSessionId: websiteVisitors.lastSessionId,
-      })
-      .from(websiteVisitors)
-      .leftJoin(users, eq(websiteVisitors.userId, users.id))
-      .where(eq(websiteVisitors.isOnline, true))
-      .orderBy(desc(websiteVisitors.lastHeartbeatAt))
-      .limit(20);
-
-    // 6. Recent Activity feed (non-heartbeat)
-    const recentActivities = await db
-      .select({
-        id: userActivityLogs.id,
-        eventType: userActivityLogs.eventType,
-        moduleName: userActivityLogs.moduleName,
-        actionName: userActivityLogs.actionName,
-        recordType: userActivityLogs.recordType,
-        recordId: userActivityLogs.recordId,
-        result: userActivityLogs.result,
-        eventTimestamp: userActivityLogs.eventTimestamp,
-        userName: users.name,
-        userRole: users.role,
-      })
-      .from(userActivityLogs)
-      .leftJoin(users, eq(userActivityLogs.userId, users.id))
-      .orderBy(desc(userActivityLogs.eventTimestamp))
-      .limit(12);
-
-    res.json({
-      kpis: {
-        totalVisitors: visitorTotals?.totalVisitors || 0,
-        registeredVisitors: visitorTotals?.registeredVisitors || 0,
-        totalRegisteredUsers: registeredUsersCount?.count || 0,
-        guestVisitors: visitorTotals?.guestVisitors || 0,
-        onlineVisitors: visitorTotals?.onlineVisitors || 0,
-        onlineUsers: onlineUsersNow?.count || 0,
-        activeUsersToday: activeUsersToday?.count || 0,
-        totalSessions: sessionStats?.totalSessions || 0,
-        activeSessionsNow: sessionStats?.activeSessionsNow || 0,
-        avgSessionDurationSeconds: Math.round(sessionStats?.avgDurationSec || 0),
-        totalPageViews: pageStats?.totalPageViews || 0,
-        avgTimeOnPageSeconds: Math.round(pageStats?.avgTimeOnPageSec || 0),
-        totalLogins: loginStats?.totalLogins || 0,
-        failedLogins: loginStats?.failedLogins || 0,
-      },
-      mostVisitedPages,
-      dailyTraffic: dailyRows.rows.map((r: any) => ({
-        label: r.bucket,
-        visitors: Number(r.visitors || 0),
-        sessions: Number(r.sessions || 0),
-        pageViews: Number(r.page_views || 0),
-      })),
-      weeklyTraffic: weeklyRows.rows.map((r: any) => ({
-        label: r.bucket,
-        visitors: Number(r.visitors || 0),
-        sessions: Number(r.sessions || 0),
-        pageViews: Number(r.page_views || 0),
-      })),
-      monthlyTraffic: monthlyRows.rows.map((r: any) => ({
-        label: r.bucket,
-        visitors: Number(r.visitors || 0),
-        sessions: Number(r.sessions || 0),
-        pageViews: Number(r.page_views || 0),
-      })),
-      deviceBreakdown,
-      browserBreakdown,
-      osBreakdown,
-      referralBreakdown: referralBreakdown.map((r) => ({ name: r.name || 'Direct', value: r.value })),
-      onlineList,
-      recentActivities,
-    });
-  } catch (err: any) {
-    console.error('Analytics overview error:', err);
-    res.status(500).json({ error: 'Failed to load analytics overview' });
   }
-});
+);
 
 // Visitor Management Table
-analyticsRouter.get('/analytics/visitors', requireAuth, requireRole(['admin']), async (req: AuthRequest, res: Response) => {
-  try {
-    await expireStaleSessions();
+analyticsRouter.get(
+  '/analytics/visitors',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      await expireStaleSessions();
 
-    const search = String(req.query.search || '').trim();
-    const type = String(req.query.type || 'all');
-    const status = String(req.query.status || 'all');
-    const startDate = req.query.startDate ? String(req.query.startDate) : '';
-    const endDate = req.query.endDate ? String(req.query.endDate) : '';
+      const search = String(req.query.search || '').trim();
+      const type = String(req.query.type || 'all');
+      const status = String(req.query.status || 'all');
+      const startDate = req.query.startDate ? String(req.query.startDate) : '';
+      const endDate = req.query.endDate ? String(req.query.endDate) : '';
 
-    const conditions = [];
-    if (type === 'Guest' || type === 'Registered User') {
-      conditions.push(eq(websiteVisitors.visitorType, type));
-    }
-    if (status === 'online') {
-      conditions.push(eq(websiteVisitors.isOnline, true));
-    } else if (status === 'offline') {
-      conditions.push(eq(websiteVisitors.isOnline, false));
-    }
-    if (startDate) {
-      conditions.push(gte(websiteVisitors.lastVisitAt, new Date(`${startDate}T00:00:00.000Z`)));
-    }
-    if (endDate) {
-      conditions.push(lte(websiteVisitors.lastVisitAt, new Date(`${endDate}T23:59:59.999Z`)));
-    }
-    if (search) {
-      const q = `%${search}%`;
-      conditions.push(
-        or(
-          ilike(websiteVisitors.visitorId, q),
-          ilike(users.name, q),
-          ilike(users.email, q),
-          ilike(websiteVisitors.browserName, q),
-          ilike(websiteVisitors.deviceType, q),
-          ilike(websiteVisitors.operatingSystem, q)
-        )
-      );
-    }
-
-    const rows = await db
-      .select({
-        id: websiteVisitors.id,
-        visitorId: websiteVisitors.visitorId,
-        userId: websiteVisitors.userId,
-        userName: users.name,
-        email: users.email,
-        userRole: users.role,
-        visitorType: websiteVisitors.visitorType,
-        firstVisitAt: websiteVisitors.firstVisitAt,
-        lastVisitAt: websiteVisitors.lastVisitAt,
-        totalVisits: websiteVisitors.totalVisits,
-        browserName: websiteVisitors.browserName,
-        operatingSystem: websiteVisitors.operatingSystem,
-        deviceType: websiteVisitors.deviceType,
-        lastSessionId: websiteVisitors.lastSessionId,
-        referralSource: websiteVisitors.referralSource,
-        isOnline: websiteVisitors.isOnline,
-        lastHeartbeatAt: websiteVisitors.lastHeartbeatAt,
-      })
-      .from(websiteVisitors)
-      .leftJoin(users, eq(websiteVisitors.userId, users.id))
-      .where(conditions.length ? and(...conditions) : undefined)
-      .orderBy(desc(websiteVisitors.isOnline), desc(websiteVisitors.lastVisitAt))
-      .limit(200);
-
-    const visitorIds = rows.map((r) => r.visitorId);
-    const sessionStatsMap: Record<string, { sessions: number; pageViews: number; totalDuration: number }> = {};
-
-    if (visitorIds.length > 0) {
-      const stats = await db
-        .select({
-          visitorId: visitorSessions.visitorId,
-          sessions: sql<number>`count(*)::int`,
-          pageViews: sql<number>`coalesce(sum(${visitorSessions.pageViewsCount}), 0)::int`,
-          totalDuration: sql<number>`coalesce(sum(${visitorSessions.durationSeconds}), 0)::int`,
-        })
-        .from(visitorSessions)
-        .where(inArray(visitorSessions.visitorId, visitorIds))
-        .groupBy(visitorSessions.visitorId);
-
-      for (const s of stats) {
-        sessionStatsMap[s.visitorId] = {
-          sessions: s.sessions,
-          pageViews: s.pageViews,
-          totalDuration: s.totalDuration,
-        };
+      const filter: Record<string, any> = {};
+      if (type === 'Guest' || type === 'Registered User') {
+        filter.visitorType = type;
       }
-    }
+      if (status === 'online') {
+        filter.isOnline = true;
+      } else if (status === 'offline') {
+        filter.isOnline = false;
+      }
+      if (startDate || endDate) {
+        filter.lastVisitAt = {};
+        if (startDate) filter.lastVisitAt.$gte = new Date(`${startDate}T00:00:00.000Z`);
+        if (endDate) filter.lastVisitAt.$lte = new Date(`${endDate}T23:59:59.999Z`);
+      }
 
-    res.json(
-      rows.map((r) => ({
-        ...r,
-        totalSessions: sessionStatsMap[r.visitorId]?.sessions || 0,
-        totalPageViews: sessionStatsMap[r.visitorId]?.pageViews || 0,
-        totalDurationSeconds: sessionStatsMap[r.visitorId]?.totalDuration || 0,
-      }))
-    );
-  } catch (err: any) {
-    console.error('Analytics visitors error:', err);
-    res.status(500).json({ error: 'Failed to load visitors' });
+      if (search) {
+        const regex = new RegExp(escapeRegex(search), 'i');
+        const matchedUsers = await User.find({
+          $or: [{ name: regex }, { email: regex }],
+        })
+          .select({ id: 1, _id: 0 })
+          .lean();
+        const matchedUserIds = matchedUsers.map((u) => u.id);
+
+        filter.$or = [
+          { visitorId: regex },
+          { browserName: regex },
+          { deviceType: regex },
+          { operatingSystem: regex },
+          ...(matchedUserIds.length > 0 ? [{ userId: { $in: matchedUserIds } }] : []),
+        ];
+      }
+
+      const rows = await WebsiteVisitor.find(filter)
+        .sort({ isOnline: -1, lastVisitAt: -1 })
+        .limit(200)
+        .lean();
+
+      const userMap = await getUserMapByIds(rows.map((r) => r.userId));
+      const visitorIds = rows.map((r) => r.visitorId);
+      const sessionStatsMap: Record<
+        string,
+        { sessions: number; pageViews: number; totalDuration: number }
+      > = {};
+
+      if (visitorIds.length > 0) {
+        const stats = await VisitorSession.aggregate([
+          { $match: { visitorId: { $in: visitorIds } } },
+          {
+            $group: {
+              _id: '$visitorId',
+              sessions: { $sum: 1 },
+              pageViews: { $sum: '$pageViewsCount' },
+              totalDuration: { $sum: '$durationSeconds' },
+            },
+          },
+        ]);
+
+        for (const s of stats) {
+          sessionStatsMap[s._id] = {
+            sessions: s.sessions,
+            pageViews: s.pageViews,
+            totalDuration: s.totalDuration,
+          };
+        }
+      }
+
+      res.json(
+        rows.map((r) => {
+          const u = r.userId ? userMap.get(r.userId) : undefined;
+          return {
+            id: r.id,
+            visitorId: r.visitorId,
+            userId: r.userId,
+            userName: u?.name || null,
+            email: u?.email || null,
+            userRole: u?.role || null,
+            visitorType: r.visitorType,
+            firstVisitAt: r.firstVisitAt,
+            lastVisitAt: r.lastVisitAt,
+            totalVisits: r.totalVisits,
+            browserName: r.browserName,
+            operatingSystem: r.operatingSystem,
+            deviceType: r.deviceType,
+            lastSessionId: r.lastSessionId,
+            referralSource: r.referralSource,
+            isOnline: r.isOnline,
+            lastHeartbeatAt: r.lastHeartbeatAt,
+            totalSessions: sessionStatsMap[r.visitorId]?.sessions || 0,
+            totalPageViews: sessionStatsMap[r.visitorId]?.pageViews || 0,
+            totalDurationSeconds: sessionStatsMap[r.visitorId]?.totalDuration || 0,
+          };
+        })
+      );
+    } catch (err: any) {
+      console.error('Analytics visitors error:', err);
+      res.status(500).json({ error: 'Failed to load visitors' });
+    }
   }
-});
+);
 
-// Single Visitor Detail (Sessions, Login History, Page Visits, Activities)
-analyticsRouter.get('/analytics/visitors/:visitorId', requireAuth, requireRole(['admin']), async (req: AuthRequest, res: Response) => {
-  try {
-    await expireStaleSessions();
-    const visitorId = sanitizeVisitorId(req.params.visitorId);
-    if (!visitorId) {
-      return res.status(400).json({ error: 'Invalid visitor ID' });
+// Single Visitor Detail
+analyticsRouter.get(
+  '/analytics/visitors/:visitorId',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      await expireStaleSessions();
+      const visitorId = sanitizeVisitorId(req.params.visitorId);
+      if (!visitorId) {
+        return res.status(400).json({ error: 'Invalid visitor ID' });
+      }
+
+      const v = await WebsiteVisitor.findOne({ visitorId }).lean();
+      if (!v) {
+        return res.status(404).json({ error: 'Visitor not found' });
+      }
+
+      const userMap = await getUserMapByIds([v.userId]);
+      const u = v.userId ? userMap.get(v.userId) : undefined;
+
+      const [sessions, pageViews, logins, activities] = await Promise.all([
+        VisitorSession.find({ visitorId }).sort({ startedAt: -1 }).limit(50).lean(),
+        PageVisitLog.find({ visitorId }).sort({ visitedAt: -1 }).limit(100).lean(),
+        LoginHistory.find(
+          v.userId ? { $or: [{ visitorId }, { userId: v.userId }] } : { visitorId }
+        )
+          .sort({ loginAt: -1 })
+          .limit(50)
+          .lean(),
+        UserActivityLog.find(
+          v.userId ? { $or: [{ visitorId }, { userId: v.userId }] } : { visitorId }
+        )
+          .sort({ eventTimestamp: -1 })
+          .limit(v.userId ? 100 : 50)
+          .lean(),
+      ]);
+
+      res.json({
+        visitor: {
+          id: v.id,
+          visitorId: v.visitorId,
+          userId: v.userId,
+          userName: u?.name || null,
+          email: u?.email || null,
+          userRole: u?.role || null,
+          visitorType: v.visitorType,
+          firstVisitAt: v.firstVisitAt,
+          lastVisitAt: v.lastVisitAt,
+          totalVisits: v.totalVisits,
+          browserName: v.browserName,
+          operatingSystem: v.operatingSystem,
+          deviceType: v.deviceType,
+          lastSessionId: v.lastSessionId,
+          referralSource: v.referralSource,
+          isOnline: v.isOnline,
+          lastHeartbeatAt: v.lastHeartbeatAt,
+        },
+        sessions: sessions.map((s) => cleanDoc(s)),
+        pageViews: pageViews.map((p) => cleanDoc(p)),
+        loginHistory: logins.map((l) => cleanDoc(l)),
+        activities: activities.map((a) => cleanDoc(a)),
+      });
+    } catch (err: any) {
+      console.error('Visitor detail error:', err);
+      res.status(500).json({ error: 'Failed to load visitor details' });
     }
-
-    const [visitor] = await db
-      .select({
-        id: websiteVisitors.id,
-        visitorId: websiteVisitors.visitorId,
-        userId: websiteVisitors.userId,
-        userName: users.name,
-        email: users.email,
-        userRole: users.role,
-        visitorType: websiteVisitors.visitorType,
-        firstVisitAt: websiteVisitors.firstVisitAt,
-        lastVisitAt: websiteVisitors.lastVisitAt,
-        totalVisits: websiteVisitors.totalVisits,
-        browserName: websiteVisitors.browserName,
-        operatingSystem: websiteVisitors.operatingSystem,
-        deviceType: websiteVisitors.deviceType,
-        lastSessionId: websiteVisitors.lastSessionId,
-        referralSource: websiteVisitors.referralSource,
-        isOnline: websiteVisitors.isOnline,
-        lastHeartbeatAt: websiteVisitors.lastHeartbeatAt,
-      })
-      .from(websiteVisitors)
-      .leftJoin(users, eq(websiteVisitors.userId, users.id))
-      .where(eq(websiteVisitors.visitorId, visitorId))
-      .limit(1);
-
-    if (!visitor) {
-      return res.status(404).json({ error: 'Visitor not found' });
-    }
-
-    const [sessions, pageViews, logins, activities] = await Promise.all([
-      db
-        .select()
-        .from(visitorSessions)
-        .where(eq(visitorSessions.visitorId, visitorId))
-        .orderBy(desc(visitorSessions.startedAt))
-        .limit(50),
-      db
-        .select()
-        .from(pageVisitLogs)
-        .where(eq(pageVisitLogs.visitorId, visitorId))
-        .orderBy(desc(pageVisitLogs.visitedAt))
-        .limit(100),
-      visitor.userId
-        ? db
-            .select()
-            .from(loginHistory)
-            .where(or(eq(loginHistory.visitorId, visitorId), eq(loginHistory.userId, visitor.userId)))
-            .orderBy(desc(loginHistory.loginAt))
-            .limit(50)
-        : db
-            .select()
-            .from(loginHistory)
-            .where(eq(loginHistory.visitorId, visitorId))
-            .orderBy(desc(loginHistory.loginAt))
-            .limit(50),
-      visitor.userId
-        ? db
-            .select()
-            .from(userActivityLogs)
-            .where(or(eq(userActivityLogs.visitorId, visitorId), eq(userActivityLogs.userId, visitor.userId)))
-            .orderBy(desc(userActivityLogs.eventTimestamp))
-            .limit(100)
-        : db
-            .select()
-            .from(userActivityLogs)
-            .where(eq(userActivityLogs.visitorId, visitorId))
-            .orderBy(desc(userActivityLogs.eventTimestamp))
-            .limit(50),
-    ]);
-
-    res.json({ visitor, sessions, pageViews, loginHistory: logins, activities });
-  } catch (err: any) {
-    console.error('Visitor detail error:', err);
-    res.status(500).json({ error: 'Failed to load visitor details' });
   }
-});
+);
 
 // Login History Table
-analyticsRouter.get('/analytics/login-history', requireAuth, requireRole(['admin']), async (req: AuthRequest, res: Response) => {
-  try {
-    await expireStaleSessions();
+analyticsRouter.get(
+  '/analytics/login-history',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      await expireStaleSessions();
 
-    const search = String(req.query.search || '').trim();
-    const status = String(req.query.status || 'all');
-    const startDate = req.query.startDate ? String(req.query.startDate) : '';
-    const endDate = req.query.endDate ? String(req.query.endDate) : '';
+      const search = String(req.query.search || '').trim();
+      const status = String(req.query.status || 'all');
+      const startDate = req.query.startDate ? String(req.query.startDate) : '';
+      const endDate = req.query.endDate ? String(req.query.endDate) : '';
 
-    const conditions = [];
-    if (status && status !== 'all') {
-      conditions.push(eq(loginHistory.loginStatus, status));
-    }
-    if (startDate) {
-      conditions.push(gte(loginHistory.loginAt, new Date(`${startDate}T00:00:00.000Z`)));
-    }
-    if (endDate) {
-      conditions.push(lte(loginHistory.loginAt, new Date(`${endDate}T23:59:59.999Z`)));
-    }
-    if (search) {
-      const q = `%${search}%`;
-      conditions.push(
-        or(
-          ilike(loginHistory.userName, q),
-          ilike(loginHistory.email, q),
-          ilike(loginHistory.ipAddress, q)
-        )
-      );
-    }
+      const filter: Record<string, any> = {};
+      if (status && status !== 'all') {
+        filter.loginStatus = status;
+      }
+      if (startDate || endDate) {
+        filter.loginAt = {};
+        if (startDate) filter.loginAt.$gte = new Date(`${startDate}T00:00:00.000Z`);
+        if (endDate) filter.loginAt.$lte = new Date(`${endDate}T23:59:59.999Z`);
+      }
+      if (search) {
+        const regex = new RegExp(escapeRegex(search), 'i');
+        filter.$or = [{ userName: regex }, { email: regex }, { ipAddress: regex }];
+      }
 
-    const rows = await db
-      .select()
-      .from(loginHistory)
-      .where(conditions.length ? and(...conditions) : undefined)
-      .orderBy(desc(loginHistory.loginAt))
-      .limit(200);
-
-    res.json(rows);
-  } catch (err: any) {
-    console.error('Login history error:', err);
-    res.status(500).json({ error: 'Failed to load login history' });
+      const rows = await LoginHistory.find(filter).sort({ loginAt: -1 }).limit(200).lean();
+      res.json(rows.map((r) => cleanDoc(r)));
+    } catch (err: any) {
+      console.error('Login history error:', err);
+      res.status(500).json({ error: 'Failed to load login history' });
+    }
   }
-});
+);
 
 // Page Views Log Table
-analyticsRouter.get('/analytics/page-views', requireAuth, requireRole(['admin']), async (req: AuthRequest, res: Response) => {
-  try {
-    const search = String(req.query.search || '').trim();
-    const startDate = req.query.startDate ? String(req.query.startDate) : '';
-    const endDate = req.query.endDate ? String(req.query.endDate) : '';
+analyticsRouter.get(
+  '/analytics/page-views',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const search = String(req.query.search || '').trim();
+      const startDate = req.query.startDate ? String(req.query.startDate) : '';
+      const endDate = req.query.endDate ? String(req.query.endDate) : '';
 
-    const conditions = [];
-    if (startDate) {
-      conditions.push(gte(pageVisitLogs.visitedAt, new Date(`${startDate}T00:00:00.000Z`)));
-    }
-    if (endDate) {
-      conditions.push(lte(pageVisitLogs.visitedAt, new Date(`${endDate}T23:59:59.999Z`)));
-    }
-    if (search) {
-      const q = `%${search}%`;
-      conditions.push(
-        or(
-          ilike(pageVisitLogs.pageName, q),
-          ilike(pageVisitLogs.pageUrl, q),
-          ilike(pageVisitLogs.visitorId, q),
-          ilike(users.name, q),
-          ilike(users.email, q)
-        )
+      const filter: Record<string, any> = {};
+      if (startDate || endDate) {
+        filter.visitedAt = {};
+        if (startDate) filter.visitedAt.$gte = new Date(`${startDate}T00:00:00.000Z`);
+        if (endDate) filter.visitedAt.$lte = new Date(`${endDate}T23:59:59.999Z`);
+      }
+      if (search) {
+        const regex = new RegExp(escapeRegex(search), 'i');
+        const matchedUsers = await User.find({ $or: [{ name: regex }, { email: regex }] })
+          .select({ id: 1, _id: 0 })
+          .lean();
+        const matchedUserIds = matchedUsers.map((u) => u.id);
+
+        filter.$or = [
+          { pageName: regex },
+          { pageUrl: regex },
+          { visitorId: regex },
+          ...(matchedUserIds.length > 0 ? [{ userId: { $in: matchedUserIds } }] : []),
+        ];
+      }
+
+      const rows = await PageVisitLog.find(filter).sort({ visitedAt: -1 }).limit(200).lean();
+      const userMap = await getUserMapByIds(rows.map((r) => r.userId));
+
+      res.json(
+        rows.map((r) => {
+          const u = r.userId ? userMap.get(r.userId) : undefined;
+          return {
+            id: r.id,
+            visitorId: r.visitorId,
+            sessionId: r.sessionId,
+            userId: r.userId,
+            userName: u?.name || null,
+            email: u?.email || null,
+            pageName: r.pageName,
+            pageUrl: r.pageUrl,
+            visitedAt: r.visitedAt,
+            exitedAt: r.exitedAt,
+            timeSpentSeconds: r.timeSpentSeconds,
+            referrerUrl: r.referrerUrl,
+          };
+        })
       );
+    } catch (err: any) {
+      console.error('Page views error:', err);
+      res.status(500).json({ error: 'Failed to load page visits' });
     }
-
-    const rows = await db
-      .select({
-        id: pageVisitLogs.id,
-        visitorId: pageVisitLogs.visitorId,
-        sessionId: pageVisitLogs.sessionId,
-        userId: pageVisitLogs.userId,
-        userName: users.name,
-        email: users.email,
-        pageName: pageVisitLogs.pageName,
-        pageUrl: pageVisitLogs.pageUrl,
-        visitedAt: pageVisitLogs.visitedAt,
-        exitedAt: pageVisitLogs.exitedAt,
-        timeSpentSeconds: pageVisitLogs.timeSpentSeconds,
-        referrerUrl: pageVisitLogs.referrerUrl,
-      })
-      .from(pageVisitLogs)
-      .leftJoin(users, eq(pageVisitLogs.userId, users.id))
-      .where(conditions.length ? and(...conditions) : undefined)
-      .orderBy(desc(pageVisitLogs.visitedAt))
-      .limit(200);
-
-    res.json(rows);
-  } catch (err: any) {
-    console.error('Page views error:', err);
-    res.status(500).json({ error: 'Failed to load page visits' });
   }
-});
+);
 
 // User Activity Logs Table
-analyticsRouter.get('/analytics/activities', requireAuth, requireRole(['admin']), async (req: AuthRequest, res: Response) => {
-  try {
-    const search = String(req.query.search || '').trim();
-    const eventType = String(req.query.eventType || 'all');
-    const moduleName = String(req.query.module || 'all');
-    const startDate = req.query.startDate ? String(req.query.startDate) : '';
-    const endDate = req.query.endDate ? String(req.query.endDate) : '';
+analyticsRouter.get(
+  '/analytics/activities',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const search = String(req.query.search || '').trim();
+      const eventType = String(req.query.eventType || 'all');
+      const moduleName = String(req.query.module || 'all');
+      const startDate = req.query.startDate ? String(req.query.startDate) : '';
+      const endDate = req.query.endDate ? String(req.query.endDate) : '';
 
-    const conditions = [];
-    if (eventType !== 'all') conditions.push(eq(userActivityLogs.eventType, eventType));
-    if (moduleName !== 'all') conditions.push(eq(userActivityLogs.moduleName, moduleName));
-    if (startDate) {
-      conditions.push(gte(userActivityLogs.eventTimestamp, new Date(`${startDate}T00:00:00.000Z`)));
-    }
-    if (endDate) {
-      conditions.push(lte(userActivityLogs.eventTimestamp, new Date(`${endDate}T23:59:59.999Z`)));
-    }
-    if (search) {
-      const q = `%${search}%`;
-      conditions.push(
-        or(
-          ilike(userActivityLogs.actionName, q),
-          ilike(userActivityLogs.moduleName, q),
-          ilike(userActivityLogs.recordId, q),
-          ilike(users.name, q),
-          ilike(users.email, q)
-        )
+      const filter: Record<string, any> = {};
+      if (eventType !== 'all') filter.eventType = eventType;
+      if (moduleName !== 'all') filter.moduleName = moduleName;
+      if (startDate || endDate) {
+        filter.eventTimestamp = {};
+        if (startDate) filter.eventTimestamp.$gte = new Date(`${startDate}T00:00:00.000Z`);
+        if (endDate) filter.eventTimestamp.$lte = new Date(`${endDate}T23:59:59.999Z`);
+      }
+      if (search) {
+        const regex = new RegExp(escapeRegex(search), 'i');
+        const matchedUsers = await User.find({ $or: [{ name: regex }, { email: regex }] })
+          .select({ id: 1, _id: 0 })
+          .lean();
+        const matchedUserIds = matchedUsers.map((u) => u.id);
+
+        filter.$or = [
+          { actionName: regex },
+          { moduleName: regex },
+          { recordId: regex },
+          ...(matchedUserIds.length > 0 ? [{ userId: { $in: matchedUserIds } }] : []),
+        ];
+      }
+
+      const rows = await UserActivityLog.find(filter)
+        .sort({ eventTimestamp: -1 })
+        .limit(250)
+        .lean();
+      const userMap = await getUserMapByIds(rows.map((r) => r.userId));
+
+      res.json(
+        rows.map((r) => {
+          const u = r.userId ? userMap.get(r.userId) : undefined;
+          return {
+            id: r.id,
+            userId: r.userId,
+            visitorId: r.visitorId,
+            sessionId: r.sessionId,
+            eventType: r.eventType,
+            moduleName: r.moduleName,
+            pagePath: r.pagePath,
+            actionName: r.actionName,
+            recordType: r.recordType,
+            recordId: r.recordId,
+            eventTimestamp: r.eventTimestamp,
+            result: r.result,
+            metadata: r.metadata,
+            userName: u?.name || null,
+            email: u?.email || null,
+            userRole: u?.role || null,
+          };
+        })
       );
+    } catch (err: any) {
+      console.error('Activities error:', err);
+      res.status(500).json({ error: 'Failed to load user activities' });
     }
-
-    const rows = await db
-      .select({
-        id: userActivityLogs.id,
-        userId: userActivityLogs.userId,
-        visitorId: userActivityLogs.visitorId,
-        sessionId: userActivityLogs.sessionId,
-        eventType: userActivityLogs.eventType,
-        moduleName: userActivityLogs.moduleName,
-        pagePath: userActivityLogs.pagePath,
-        actionName: userActivityLogs.actionName,
-        recordType: userActivityLogs.recordType,
-        recordId: userActivityLogs.recordId,
-        eventTimestamp: userActivityLogs.eventTimestamp,
-        result: userActivityLogs.result,
-        metadata: userActivityLogs.metadata,
-        userName: users.name,
-        email: users.email,
-        userRole: users.role,
-      })
-      .from(userActivityLogs)
-      .leftJoin(users, eq(userActivityLogs.userId, users.id))
-      .where(conditions.length ? and(...conditions) : undefined)
-      .orderBy(desc(userActivityLogs.eventTimestamp))
-      .limit(250);
-
-    res.json(rows);
-  } catch (err: any) {
-    console.error('Activities error:', err);
-    res.status(500).json({ error: 'Failed to load user activities' });
   }
-});
+);
 
 // Admin CSV Export for Visitor Analytics
-analyticsRouter.get('/analytics/export', requireAuth, requireRole(['admin']), async (req: AuthRequest, res: Response) => {
-  try {
-    const type = String(req.query.type || 'visitors');
+analyticsRouter.get(
+  '/analytics/export',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const type = String(req.query.type || 'visitors');
 
-    if (type === 'login-history') {
-      const rows = await db.select().from(loginHistory).orderBy(desc(loginHistory.loginAt)).limit(500);
-      const headers = ['User Name', 'Email', 'Status', 'Provider', 'Login Time', 'Logout Time', 'Duration (s)', 'IP Address'];
-      const lines = rows.map((r) => [
-        escapeCsvCell(r.userName),
-        escapeCsvCell(r.email),
-        escapeCsvCell(r.loginStatus),
-        escapeCsvCell(r.authProvider),
-        escapeCsvCell(r.loginAt?.toISOString() || ''),
-        escapeCsvCell(r.logoutAt?.toISOString() || ''),
-        r.sessionDurationSeconds,
-        escapeCsvCell(r.ipAddress || ''),
-      ].join(','));
+      if (type === 'login-history') {
+        const rows = await LoginHistory.find({}).sort({ loginAt: -1 }).limit(500).lean();
+        const headers = [
+          'User Name',
+          'Email',
+          'Status',
+          'Provider',
+          'Login Time',
+          'Logout Time',
+          'Duration (s)',
+          'IP Address',
+        ];
+        const lines = rows.map((r) =>
+          [
+            escapeCsvCell(r.userName),
+            escapeCsvCell(r.email),
+            escapeCsvCell(r.loginStatus),
+            escapeCsvCell(r.authProvider),
+            escapeCsvCell(r.loginAt ? new Date(r.loginAt).toISOString() : ''),
+            escapeCsvCell(r.logoutAt ? new Date(r.logoutAt).toISOString() : ''),
+            r.sessionDurationSeconds,
+            escapeCsvCell(r.ipAddress || ''),
+          ].join(',')
+        );
+        res.setHeader('Content-Type', 'text/csv');
+        res.setHeader('Content-Disposition', 'attachment; filename="login_history.csv"');
+        return res.send([headers.join(','), ...lines].join('\n'));
+      }
+
+      if (type === 'page-views') {
+        const rows = await PageVisitLog.find({}).sort({ visitedAt: -1 }).limit(500).lean();
+        const userMap = await getUserMapByIds(rows.map((r) => r.userId));
+        const headers = [
+          'Page Name',
+          'Page URL',
+          'Visitor ID',
+          'User Name',
+          'Visited At',
+          'Time Spent (s)',
+        ];
+        const lines = rows.map((r) => {
+          const u = r.userId ? userMap.get(r.userId) : undefined;
+          return [
+            escapeCsvCell(r.pageName),
+            escapeCsvCell(r.pageUrl),
+            escapeCsvCell(r.visitorId),
+            escapeCsvCell(u?.name || 'Guest'),
+            escapeCsvCell(r.visitedAt ? new Date(r.visitedAt).toISOString() : ''),
+            r.timeSpentSeconds,
+          ].join(',');
+        });
+        res.setHeader('Content-Type', 'text/csv');
+        res.setHeader('Content-Disposition', 'attachment; filename="page_visits.csv"');
+        return res.send([headers.join(','), ...lines].join('\n'));
+      }
+
+      if (type === 'activities') {
+        const rows = await UserActivityLog.find({}).sort({ eventTimestamp: -1 }).limit(500).lean();
+        const userMap = await getUserMapByIds(rows.map((r) => r.userId));
+        const headers = [
+          'Timestamp',
+          'User',
+          'Event Type',
+          'Module',
+          'Action',
+          'Record ID',
+          'Result',
+        ];
+        const lines = rows.map((r) => {
+          const u = r.userId ? userMap.get(r.userId) : undefined;
+          return [
+            escapeCsvCell(r.eventTimestamp ? new Date(r.eventTimestamp).toISOString() : ''),
+            escapeCsvCell(u?.name || ''),
+            escapeCsvCell(r.eventType),
+            escapeCsvCell(r.moduleName),
+            escapeCsvCell(r.actionName),
+            escapeCsvCell(r.recordId || ''),
+            escapeCsvCell(r.result),
+          ].join(',');
+        });
+        res.setHeader('Content-Type', 'text/csv');
+        res.setHeader('Content-Disposition', 'attachment; filename="user_activities.csv"');
+        return res.send([headers.join(','), ...lines].join('\n'));
+      }
+
+      const rows = await WebsiteVisitor.find({}).sort({ lastVisitAt: -1 }).limit(500).lean();
+      const userMap = await getUserMapByIds(rows.map((r) => r.userId));
+      const headers = [
+        'Visitor ID',
+        'Visitor Name',
+        'Email',
+        'Visitor Type',
+        'Device',
+        'Browser',
+        'OS',
+        'First Visit',
+        'Last Visit',
+        'Total Visits',
+        'Status',
+      ];
+      const lines = rows.map((r) => {
+        const u = r.userId ? userMap.get(r.userId) : undefined;
+        return [
+          escapeCsvCell(r.visitorId),
+          escapeCsvCell(u?.name || 'Guest Visitor'),
+          escapeCsvCell(u?.email || ''),
+          escapeCsvCell(r.visitorType),
+          escapeCsvCell(r.deviceType),
+          escapeCsvCell(r.browserName),
+          escapeCsvCell(r.operatingSystem),
+          escapeCsvCell(r.firstVisitAt ? new Date(r.firstVisitAt).toISOString() : ''),
+          escapeCsvCell(r.lastVisitAt ? new Date(r.lastVisitAt).toISOString() : ''),
+          r.totalVisits,
+          escapeCsvCell(r.isOnline ? 'Online' : 'Offline'),
+        ].join(',');
+      });
+
       res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', 'attachment; filename="login_history.csv"');
-      return res.send([headers.join(','), ...lines].join('\n'));
+      res.setHeader('Content-Disposition', 'attachment; filename="website_visitors.csv"');
+      res.send([headers.join(','), ...lines].join('\n'));
+    } catch (err: any) {
+      console.error('Analytics export error:', err);
+      res.status(500).json({ error: 'Failed to export analytics CSV' });
     }
-
-    if (type === 'page-views') {
-      const rows = await db
-        .select({
-          pageName: pageVisitLogs.pageName,
-          pageUrl: pageVisitLogs.pageUrl,
-          visitorId: pageVisitLogs.visitorId,
-          userName: users.name,
-          visitedAt: pageVisitLogs.visitedAt,
-          timeSpentSeconds: pageVisitLogs.timeSpentSeconds,
-        })
-        .from(pageVisitLogs)
-        .leftJoin(users, eq(pageVisitLogs.userId, users.id))
-        .orderBy(desc(pageVisitLogs.visitedAt))
-        .limit(500);
-      const headers = ['Page Name', 'Page URL', 'Visitor ID', 'User Name', 'Visited At', 'Time Spent (s)'];
-      const lines = rows.map((r) => [
-        escapeCsvCell(r.pageName),
-        escapeCsvCell(r.pageUrl),
-        escapeCsvCell(r.visitorId),
-        escapeCsvCell(r.userName || 'Guest'),
-        escapeCsvCell(r.visitedAt?.toISOString() || ''),
-        r.timeSpentSeconds,
-      ].join(','));
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', 'attachment; filename="page_visits.csv"');
-      return res.send([headers.join(','), ...lines].join('\n'));
-    }
-
-    if (type === 'activities') {
-      const rows = await db
-        .select({
-          timestamp: userActivityLogs.eventTimestamp,
-          userName: users.name,
-          eventType: userActivityLogs.eventType,
-          moduleName: userActivityLogs.moduleName,
-          actionName: userActivityLogs.actionName,
-          recordId: userActivityLogs.recordId,
-          result: userActivityLogs.result,
-        })
-        .from(userActivityLogs)
-        .leftJoin(users, eq(userActivityLogs.userId, users.id))
-        .orderBy(desc(userActivityLogs.eventTimestamp))
-        .limit(500);
-      const headers = ['Timestamp', 'User', 'Event Type', 'Module', 'Action', 'Record ID', 'Result'];
-      const lines = rows.map((r) => [
-        escapeCsvCell(r.timestamp?.toISOString() || ''),
-        escapeCsvCell(r.userName || ''),
-        escapeCsvCell(r.eventType),
-        escapeCsvCell(r.moduleName),
-        escapeCsvCell(r.actionName),
-        escapeCsvCell(r.recordId || ''),
-        escapeCsvCell(r.result),
-      ].join(','));
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', 'attachment; filename="user_activities.csv"');
-      return res.send([headers.join(','), ...lines].join('\n'));
-    }
-
-    const rows = await db
-      .select({
-        visitorId: websiteVisitors.visitorId,
-        userName: users.name,
-        email: users.email,
-        visitorType: websiteVisitors.visitorType,
-        deviceType: websiteVisitors.deviceType,
-        browserName: websiteVisitors.browserName,
-        operatingSystem: websiteVisitors.operatingSystem,
-        firstVisitAt: websiteVisitors.firstVisitAt,
-        lastVisitAt: websiteVisitors.lastVisitAt,
-        totalVisits: websiteVisitors.totalVisits,
-        isOnline: websiteVisitors.isOnline,
-      })
-      .from(websiteVisitors)
-      .leftJoin(users, eq(websiteVisitors.userId, users.id))
-      .orderBy(desc(websiteVisitors.lastVisitAt))
-      .limit(500);
-
-    const headers = ['Visitor ID', 'Visitor Name', 'Email', 'Visitor Type', 'Device', 'Browser', 'OS', 'First Visit', 'Last Visit', 'Total Visits', 'Status'];
-    const lines = rows.map((r) => [
-      escapeCsvCell(r.visitorId),
-      escapeCsvCell(r.userName || 'Guest Visitor'),
-      escapeCsvCell(r.email || ''),
-      escapeCsvCell(r.visitorType),
-      escapeCsvCell(r.deviceType),
-      escapeCsvCell(r.browserName),
-      escapeCsvCell(r.operatingSystem),
-      escapeCsvCell(r.firstVisitAt?.toISOString() || ''),
-      escapeCsvCell(r.lastVisitAt?.toISOString() || ''),
-      r.totalVisits,
-      escapeCsvCell(r.isOnline ? 'Online' : 'Offline'),
-    ].join(','));
-
-    res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', 'attachment; filename="website_visitors.csv"');
-    res.send([headers.join(','), ...lines].join('\n'));
-  } catch (err: any) {
-    console.error('Analytics export error:', err);
-    res.status(500).json({ error: 'Failed to export analytics CSV' });
   }
-});
+);

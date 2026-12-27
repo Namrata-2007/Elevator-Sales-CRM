@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { ToastProvider } from './context/ToastContext.tsx';
+import { FirebaseErrorBoundary } from './components/common/FirebaseErrorBoundary.tsx';
 import { AppLayout } from './components/layout/AppLayout.tsx';
 import { LoginView } from './components/auth/LoginView.tsx';
 import { SignupView } from './components/auth/SignupView.tsx';
@@ -202,10 +203,12 @@ const MainApp: React.FC = () => {
 
 export default function App() {
   return (
-    <ToastProvider>
-      <AuthProvider>
-        <MainApp />
-      </AuthProvider>
-    </ToastProvider>
+    <FirebaseErrorBoundary>
+      <ToastProvider>
+        <AuthProvider>
+          <MainApp />
+        </AuthProvider>
+      </ToastProvider>
+    </FirebaseErrorBoundary>
   );
 }

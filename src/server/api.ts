@@ -1,24 +1,29 @@
 import express, { Request, Response } from 'express';
 import crypto from 'crypto';
 import { z } from 'zod';
-import { db } from '../db/index.ts';
 import {
-  users,
-  leads,
-  siteVisits,
-  enquiries,
-  quotations,
-  quotationRevisions,
-  followUps,
-  callLogs,
-  auditLogs,
-  rolePermissions,
-  companySettings,
-  userSessions,
-  userActivityLogs,
-  securityEvents,
+  cleanDoc,
+  escapeRegex,
+  getNextSequence,
+  isDuplicateKeyError,
+  parseNumericId,
+} from '../db/index.ts';
+import {
+  User,
+  Lead,
+  SiteVisit,
+  Enquiry,
+  Quotation,
+  QuotationRevision,
+  FollowUp,
+  CallLog,
+  AuditLog,
+  RolePermission,
+  CompanySettings,
+  UserSession,
+  UserActivityLog,
+  SecurityEvent,
 } from '../db/schema.ts';
-import { eq, desc, asc, and, or, sql, like, inArray, gte, lte } from 'drizzle-orm';
 import {
   requireAuth,
   requirePermission,
@@ -52,7 +57,12 @@ apiRouter.use((req: AuthRequest, res: Response, next) => {
   const isReportRead = method === 'GET' && (p === '/reports' || p === '/reports/export');
 
   if (!isMutation && !isReportRead) return next();
-  if (p.startsWith('/auth/') || p.startsWith('/tracking/') || p.startsWith('/analytics/') || p.startsWith('/monitoring/')) {
+  if (
+    p.startsWith('/auth/') ||
+    p.startsWith('/tracking/') ||
+    p.startsWith('/analytics/') ||
+    p.startsWith('/monitoring/')
+  ) {
     return next();
   }
 
@@ -128,9 +138,12 @@ apiRouter.use((req: AuthRequest, res: Response, next) => {
   next();
 });
 
-// Never expose password hashes in API responses
-function sanitizeUser<T extends { passwordHash?: string | null }>(user: T): Omit<T, 'passwordHash'> {
-  const { passwordHash: _omittedHash, ...safeUser } = user;
+// Never expose password hashes or Mongo internals in API responses
+function sanitizeUser<T extends { passwordHash?: string | null }>(
+  user: T
+): Omit<T, 'passwordHash'> {
+  const plain = cleanDoc<T>(user);
+  const { passwordHash: _omittedHash, ...safeUser } = plain as any;
   return safeUser;
 }
 
@@ -148,30 +161,66 @@ function verifyResetCode(input: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(inputBuf, storedBuf);
 }
 
-// Helper for generating zero-padded sequence codes safely
-async function generateCode(prefix: string, table: string, column: string): Promise<string> {
-  const result = await db.execute(sql`
-    SELECT ${sql.raw(column)} as code FROM ${sql.raw(table)}
-    ORDER BY id DESC LIMIT 1
-  `);
-  let nextNum = 1;
-  if (result.rows.length > 0 && result.rows[0].code) {
-    const lastCode = String(result.rows[0].code);
-    const match = lastCode.match(/\d+$/);
-    if (match) {
-      nextNum = parseInt(match[0], 10) + 1;
-    }
-  }
+// Helper for generating zero-padded sequence codes safely via MongoDB Counter collection
+async function generateCode(prefix: string, counterName: string): Promise<string> {
+  const nextNum = await getNextSequence(`code_${counterName}`);
   return `${prefix}-${String(nextNum).padStart(5, '0')}`;
 }
 
 // Helper to get subordinate team user IDs for a Sales Manager
 async function getSubordinateUserIds(managerId: number): Promise<number[]> {
-  const team = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(eq(users.reportingManagerId, managerId));
+  const team = await User.find({ reportingManagerId: managerId })
+    .select({ id: 1, _id: 0 })
+    .lean();
   return [managerId, ...team.map((t) => t.id)];
+}
+
+// Helper to fetch a user summary map by numeric IDs
+async function getUserSummaryMap(
+  ids: Array<number | null | undefined>
+): Promise<Map<number, { id: number; name: string; email: string; role: string; department: string }>> {
+  const uniqueIds = Array.from(
+    new Set(ids.filter((id): id is number => typeof id === 'number' && Number.isFinite(id)))
+  );
+  const map = new Map<
+    number,
+    { id: number; name: string; email: string; role: string; department: string }
+  >();
+  if (uniqueIds.length === 0) return map;
+
+  const docs = await User.find({ id: { $in: uniqueIds } })
+    .select({ id: 1, name: 1, email: 1, role: 1, department: 1, _id: 0 })
+    .lean();
+  for (const u of docs) {
+    map.set(u.id, {
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      role: u.role,
+      department: u.department,
+    });
+  }
+  return map;
+}
+
+function getUtcDayBounds(dateStr: string): { start: Date; end: Date } | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const start = new Date(`${dateStr}T00:00:00.000Z`);
+  const end = new Date(`${dateStr}T23:59:59.999Z`);
+  if (isNaN(start.getTime()) || isNaN(end.getTime())) return null;
+  return { start, end };
+}
+
+function parseOptionalInt(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const n = typeof val === 'number' ? val : parseInt(String(val), 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseOptionalFloat(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const n = typeof val === 'number' ? val : parseFloat(String(val));
+  return Number.isFinite(n) ? n : null;
 }
 
 // ----------------------------------------------------
@@ -189,7 +238,10 @@ apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) =
   }
 });
 
-const PUBLIC_SIGNUP_DESIGNATIONS: Record<string, { role: 'executive' | 'customer'; department: string }> = {
+const PUBLIC_SIGNUP_DESIGNATIONS: Record<
+  string,
+  { role: 'executive' | 'customer'; department: string }
+> = {
   'Sales Executive': { role: 'executive', department: 'Field Sales' },
   'Field Sales Representative': { role: 'executive', department: 'Field Sales' },
   'Business Development Executive': { role: 'executive', department: 'Business Development' },
@@ -251,7 +303,10 @@ function csvCell(value: unknown): string {
 
 // Public Account Registration (Strictly Non-Privileged Role Assignment)
 apiRouter.post('/auth/register', async (req: Request, res: Response) => {
-  const ip = req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress || '127.0.0.1';
+  const ip =
+    req.headers['x-forwarded-for']?.toString().split(',')[0] ||
+    req.socket.remoteAddress ||
+    '127.0.0.1';
   const ua = (req.headers['user-agent'] as string) || 'ElevatorCRM Client';
 
   try {
@@ -271,20 +326,15 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
     const { name, email, phone, designation, password, rememberMe } = parsed.data;
     const cleanEmail = email.trim().toLowerCase();
 
-    // Prevent duplicate email registrations (case-insensitive)
-    const existing = await db
-      .select({ id: users.id })
-      .from(users)
-      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
-      .limit(1);
-
-    if (existing.length > 0) {
+    const existing = await User.exists({ email: cleanEmail });
+    if (existing) {
       return res.status(409).json({
-        error: 'An account with this email address already exists. Please sign in or reset your password.',
+        error:
+          'An account with this email address already exists. Please sign in or reset your password.',
       });
     }
 
-    // Security policy: ignore any privileged role passed in request body; assign only safe non-privileged role
+    // Security policy: ignore any privileged role passed in request body
     const requestedDesignation =
       designation && PUBLIC_SIGNUP_DESIGNATIONS[designation] ? designation : 'Sales Executive';
     const roleConfig = PUBLIC_SIGNUP_DESIGNATIONS[requestedDesignation];
@@ -293,39 +343,37 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
 
     const uid = `usr-${crypto.randomBytes(6).toString('hex')}`;
     const passwordHash = hashPassword(password);
+    const newUserId = await getNextSequence('users');
 
-    const [created] = await db
-      .insert(users)
-      .values({
-        uid,
-        name: name.trim(),
-        email: cleanEmail,
-        passwordHash,
-        role: assignedRole,
-        designation: requestedDesignation,
-        phone: phone.trim(),
-        department: assignedDepartment,
-        region: 'Bengaluru HQ',
-        isActive: true,
-        failedLoginAttempts: 0,
-      })
-      .returning();
+    const createdDoc = await User.create({
+      id: newUserId,
+      uid,
+      name: name.trim(),
+      email: cleanEmail,
+      passwordHash,
+      role: assignedRole,
+      designation: requestedDesignation,
+      phone: phone.trim(),
+      department: assignedDepartment,
+      region: 'Bengaluru HQ',
+      isActive: true,
+      failedLoginAttempts: 0,
+    });
+    const created = createdDoc.toObject();
 
-    // Create active authenticated session
     const sessionId = generateSessionId();
     const now = new Date();
-    const [createdSession] = await db
-      .insert(userSessions)
-      .values({
-        userId: created.id,
-        sessionId,
-        loginAt: now,
-        lastActivityAt: now,
-        sessionStatus: 'Active',
-        ipAddress: ip,
-        userAgent: ua,
-      })
-      .returning();
+    const newSessionId = await getNextSequence('user_sessions');
+    const createdSessionDoc = await UserSession.create({
+      id: newSessionId,
+      userId: created.id,
+      sessionId,
+      loginAt: now,
+      lastActivityAt: now,
+      sessionStatus: 'Active',
+      ipAddress: ip,
+      userAgent: ua,
+    });
 
     await recordLoginHistory({
       userId: created.id,
@@ -377,13 +425,14 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
       sessionId,
       token: sessionId,
       redirectTab: 'dashboard',
-      session: createdSession,
+      session: cleanDoc(createdSessionDoc),
       message: 'Account created successfully! Welcome to Elevator Sales CRM.',
     });
   } catch (error: any) {
-    if (error?.code === '23505' || error?.cause?.code === '23505') {
+    if (isDuplicateKeyError(error)) {
       return res.status(409).json({
-        error: 'An account with this email address already exists. Please sign in or reset your password.',
+        error:
+          'An account with this email address already exists. Please sign in or reset your password.',
       });
     }
     console.error('Registration error:', error);
@@ -393,7 +442,10 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
 
 // Secure Password Authentication with Session Creation
 apiRouter.post('/auth/login', async (req: Request, res: Response) => {
-  const ip = req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress || '127.0.0.1';
+  const ip =
+    req.headers['x-forwarded-for']?.toString().split(',')[0] ||
+    req.socket.remoteAddress ||
+    '127.0.0.1';
   const ua = (req.headers['user-agent'] as string) || 'ElevatorCRM Client';
 
   try {
@@ -408,13 +460,7 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const match = await db
-      .select()
-      .from(users)
-      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
-      .limit(1);
-
-    const targetUser = match.length > 0 ? match[0] : null;
+    const targetUser = await User.findOne({ email: cleanEmail }).lean();
 
     if (!targetUser) {
       await logSecurityEvent({
@@ -424,10 +470,11 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         userAgent: ua,
         details: `Login rejected: No account found for identifier '${cleanEmail}'`,
       });
-      return res.status(401).json({ error: 'Invalid email address or password. Please verify your credentials and try again.' });
+      return res.status(401).json({
+        error: 'Invalid email address or password. Please verify your credentials and try again.',
+      });
     }
 
-    // Check account status
     if (!targetUser.isActive) {
       await logSecurityEvent({
         eventType: 'FAILED_LOGIN',
@@ -435,14 +482,17 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         userId: targetUser.id,
         ipAddress: ip,
         userAgent: ua,
-        details: `Login rejected: Account is deactivated`,
+        details: 'Login rejected: Account is deactivated',
       });
-      return res.status(403).json({ error: 'This account has been deactivated. Please contact your system administrator.' });
+      return res.status(403).json({
+        error: 'This account has been deactivated. Please contact your system administrator.',
+      });
     }
 
-    // Check temporary lockout
     if (targetUser.lockoutUntil && new Date(targetUser.lockoutUntil) > new Date()) {
-      const waitMins = Math.ceil((new Date(targetUser.lockoutUntil).getTime() - Date.now()) / 60000);
+      const waitMins = Math.ceil(
+        (new Date(targetUser.lockoutUntil).getTime() - Date.now()) / 60000
+      );
       await logSecurityEvent({
         eventType: 'ACCOUNT_LOCKED',
         email: targetUser.email,
@@ -458,22 +508,20 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
 
     if (!targetUser.passwordHash) {
       return res.status(401).json({
-        error: 'Password authentication is not configured for this account yet. Please use "Forgot Password?" to set a password or sign in with Google Workspace.',
+        error:
+          'Password authentication is not configured for this account yet. Please use "Forgot Password?" to set a password or sign in with Google Workspace.',
       });
     }
 
-    // Strict scrypt password verification
     const isMatch = verifyPassword(password, targetUser.passwordHash);
     if (!isMatch) {
       const attempts = (targetUser.failedLoginAttempts || 0) + 1;
-      let lockout: Date | null = null;
-      if (attempts >= 5) {
-        lockout = new Date(Date.now() + 15 * 60 * 1000); // 15 mins lock
-      }
-      await db
-        .update(users)
-        .set({ failedLoginAttempts: attempts, lockoutUntil: lockout })
-        .where(eq(users.id, targetUser.id));
+      const lockout = attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
+
+      await User.updateOne(
+        { id: targetUser.id },
+        { $set: { failedLoginAttempts: attempts, lockoutUntil: lockout, updatedAt: new Date() } }
+      );
 
       await logSecurityEvent({
         eventType: attempts >= 5 ? 'ACCOUNT_LOCKED' : 'FAILED_LOGIN',
@@ -507,32 +555,27 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
       });
     }
 
-    // Clear failed attempts on successful login
     if (targetUser.failedLoginAttempts > 0 || targetUser.lockoutUntil) {
-      await db
-        .update(users)
-        .set({ failedLoginAttempts: 0, lockoutUntil: null })
-        .where(eq(users.id, targetUser.id));
+      await User.updateOne(
+        { id: targetUser.id },
+        { $set: { failedLoginAttempts: 0, lockoutUntil: null, updatedAt: new Date() } }
+      );
     }
 
-    // Create session record in user_sessions
     const sessionId = generateSessionId();
     const now = new Date();
+    const newSessionId = await getNextSequence('user_sessions');
+    const createdSessionDoc = await UserSession.create({
+      id: newSessionId,
+      userId: targetUser.id,
+      sessionId,
+      loginAt: now,
+      lastActivityAt: now,
+      sessionStatus: 'Active',
+      ipAddress: ip,
+      userAgent: ua,
+    });
 
-    const [createdSession] = await db
-      .insert(userSessions)
-      .values({
-        userId: targetUser.id,
-        sessionId,
-        loginAt: now,
-        lastActivityAt: now,
-        sessionStatus: 'Active',
-        ipAddress: ip,
-        userAgent: ua,
-      })
-      .returning();
-
-    // Log user activity
     await logUserActivity({
       userId: targetUser.id,
       sessionId,
@@ -556,7 +599,6 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
       req,
     });
 
-    // Log audit event
     await logAuditEvent({
       userId: targetUser.id,
       userName: targetUser.name,
@@ -570,15 +612,12 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
 
     const permissions = await loadUserPermissions(targetUser.role, targetUser.customPermissions);
 
-    // Determine target dashboard tab
-    const redirectTab = 'dashboard';
-
     res.json({
       user: { ...sanitizeUser(targetUser), permissions },
       sessionId,
       token: sessionId,
-      redirectTab,
-      session: createdSession,
+      redirectTab: 'dashboard',
+      session: cleanDoc(createdSessionDoc),
     });
   } catch (error: any) {
     console.error('Login error:', error);
@@ -592,7 +631,10 @@ apiRouter.post('/auth/sync-google', requireAuth, async (req: AuthRequest, res: R
     if (!req.user) {
       return res.status(401).json({ error: 'Not authenticated' });
     }
-    const ip = req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress || '127.0.0.1';
+    const ip =
+      req.headers['x-forwarded-for']?.toString().split(',')[0] ||
+      req.socket.remoteAddress ||
+      '127.0.0.1';
 
     await logUserActivity({
       userId: req.user.id,
@@ -646,64 +688,54 @@ apiRouter.post('/auth/switch-role', requireAuth, async (req: AuthRequest, res: R
       return res.status(401).json({ error: 'Authentication required to switch roles.' });
     }
 
-    const validRoles: UserRole[] = [
-      'admin',
-      'manager',
-      'executive',
-      'telecaller',
-      'engineer',
-      'commercial',
-      'director',
-      'customer',
-    ];
     const requestedRole = String(req.body?.role || '').trim() as UserRole;
-
-    if (!validRoles.includes(requestedRole)) {
+    if (!VALID_ROLES.includes(requestedRole)) {
       return res.status(400).json({ error: 'Invalid CRM role selected.' });
     }
 
-    const candidates = await db
-      .select()
-      .from(users)
-      .where(and(eq(users.role, requestedRole), eq(users.isActive, true)))
-      .orderBy(asc(users.id))
-      .limit(1);
+    const targetUser = await User.findOne({ role: requestedRole, isActive: true })
+      .sort({ id: 1 })
+      .lean();
 
-    if (candidates.length === 0) {
-      return res.status(404).json({ error: `No active user account found for role "${requestedRole}".` });
+    if (!targetUser) {
+      return res
+        .status(404)
+        .json({ error: `No active user account found for role "${requestedRole}".` });
     }
 
-    const targetUser = candidates[0];
     const now = new Date();
-    const ip = req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress || '127.0.0.1';
+    const ip =
+      req.headers['x-forwarded-for']?.toString().split(',')[0] ||
+      req.socket.remoteAddress ||
+      '127.0.0.1';
     const ua = req.headers['user-agent'] || 'Unknown Browser';
 
-    // Close previous session cleanly if switching to a different account
     if (req.sessionId) {
-      const prevSessions = await db
-        .select()
-        .from(userSessions)
-        .where(eq(userSessions.sessionId, req.sessionId))
-        .limit(1);
-
-      if (prevSessions.length > 0 && prevSessions[0].sessionStatus === 'Active') {
-        const prev = prevSessions[0];
-        const duration = Math.max(1, Math.round((now.getTime() - new Date(prev.loginAt).getTime()) / 1000));
-        await db
-          .update(userSessions)
-          .set({
-            sessionStatus: 'Logged Out',
-            logoutAt: now,
-            logoutReason: `Switched role to ${requestedRole}`,
-            sessionDurationSeconds: duration,
-            updatedAt: now,
-          })
-          .where(eq(userSessions.id, prev.id));
+      const prev = await UserSession.findOne({ sessionId: req.sessionId }).lean();
+      if (prev && prev.sessionStatus === 'Active') {
+        const duration = Math.max(
+          1,
+          Math.round((now.getTime() - new Date(prev.loginAt).getTime()) / 1000)
+        );
+        await UserSession.updateOne(
+          { id: prev.id },
+          {
+            $set: {
+              sessionStatus: 'Logged Out',
+              logoutAt: now,
+              logoutReason: `Switched role to ${requestedRole}`,
+              sessionDurationSeconds: duration,
+              updatedAt: now,
+            },
+          }
+        );
       }
     }
 
     const sessionId = generateSessionId();
-    await db.insert(userSessions).values({
+    const newSessionId = await getNextSequence('user_sessions');
+    await UserSession.create({
+      id: newSessionId,
       userId: targetUser.id,
       sessionId,
       loginAt: now,
@@ -721,7 +753,11 @@ apiRouter.post('/auth/switch-role', requireAuth, async (req: AuthRequest, res: R
       pagePath: '/dashboard',
       actionName: `Switched active CRM role from ${req.user.role} to ${targetUser.role}`,
       result: 'Success',
-      metadata: { previousUserId: req.user.id, previousRole: req.user.role, newRole: targetUser.role },
+      metadata: {
+        previousUserId: req.user.id,
+        previousRole: req.user.role,
+        newRole: targetUser.role,
+      },
     });
 
     await recordLogoutHistory({
@@ -774,40 +810,39 @@ apiRouter.post('/auth/logout', async (req: Request, res: Response) => {
     const headerSessId = (req.headers['x-session-id'] as string) || '';
     const bodySessId = req.body?.sessionId || '';
 
-    const token = (authHeader && authHeader.startsWith('Bearer '))
-      ? authHeader.split('Bearer ')[1].trim()
-      : (bodySessId || headerSessId || '');
+    const token =
+      authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.split('Bearer ')[1].trim()
+        : bodySessId || headerSessId || '';
 
     if (!token) {
       return res.json({ success: true, message: 'Already signed out' });
     }
 
-    const matches = await db
-      .select()
-      .from(userSessions)
-      .where(eq(userSessions.sessionId, token))
-      .limit(1);
-
-    if (matches.length > 0) {
-      const sess = matches[0];
+    const sess = await UserSession.findOne({ sessionId: token }).lean();
+    if (sess) {
       if (sess.sessionStatus === 'Logged Out') {
         return res.json({ success: true, message: 'Session already logged out' });
       }
 
       const now = new Date();
-      const loginTime = new Date(sess.loginAt).getTime();
-      const duration = Math.max(1, Math.round((now.getTime() - loginTime) / 1000));
+      const duration = Math.max(
+        1,
+        Math.round((now.getTime() - new Date(sess.loginAt).getTime()) / 1000)
+      );
 
-      await db
-        .update(userSessions)
-        .set({
-          sessionStatus: 'Logged Out',
-          logoutAt: now,
-          logoutReason: req.body.reason || 'User Logout',
-          sessionDurationSeconds: duration,
-          updatedAt: now,
-        })
-        .where(eq(userSessions.id, sess.id));
+      await UserSession.updateOne(
+        { id: sess.id },
+        {
+          $set: {
+            sessionStatus: 'Logged Out',
+            logoutAt: now,
+            logoutReason: req.body?.reason || 'User Logout',
+            sessionDurationSeconds: duration,
+            updatedAt: now,
+          },
+        }
+      );
 
       await recordLogoutHistory({
         sessionId: sess.sessionId,
@@ -825,7 +860,7 @@ apiRouter.post('/auth/logout', async (req: Request, res: Response) => {
         pagePath: '/logout',
         actionName: 'User logged out',
         result: 'Success',
-        metadata: { durationSeconds: duration, reason: req.body.reason || 'User Logout' },
+        metadata: { durationSeconds: duration, reason: req.body?.reason || 'User Logout' },
       });
 
       await logAuditEvent({
@@ -847,32 +882,33 @@ apiRouter.post('/auth/logout', async (req: Request, res: Response) => {
 // Heartbeat & active usage accumulation endpoint
 apiRouter.post('/auth/heartbeat', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { activeSeconds, currentModule, pagePath } = req.body;
+    const { activeSeconds } = req.body;
     const now = new Date();
 
     if (req.sessionId) {
-      const matches = await db
-        .select()
-        .from(userSessions)
-        .where(eq(userSessions.sessionId, req.sessionId))
-        .limit(1);
-
-      if (matches.length > 0) {
-        const s = matches[0];
-        const addedActive = typeof activeSeconds === 'number' && activeSeconds > 0 && activeSeconds <= 60 ? activeSeconds : 0;
+      const s = await UserSession.findOne({ sessionId: req.sessionId }).lean();
+      if (s) {
+        const addedActive =
+          typeof activeSeconds === 'number' && activeSeconds > 0 && activeSeconds <= 60
+            ? activeSeconds
+            : 0;
         const newActive = (s.activeDurationSeconds || 0) + addedActive;
-        const loginTime = new Date(s.loginAt).getTime();
-        const totalDuration = Math.max(1, Math.round((now.getTime() - loginTime) / 1000));
+        const totalDuration = Math.max(
+          1,
+          Math.round((now.getTime() - new Date(s.loginAt).getTime()) / 1000)
+        );
 
-        await db
-          .update(userSessions)
-          .set({
-            lastActivityAt: now,
-            activeDurationSeconds: newActive,
-            sessionDurationSeconds: totalDuration,
-            updatedAt: now,
-          })
-          .where(eq(userSessions.id, s.id));
+        await UserSession.updateOne(
+          { id: s.id },
+          {
+            $set: {
+              lastActivityAt: now,
+              activeDurationSeconds: newActive,
+              sessionDurationSeconds: totalDuration,
+              updatedAt: now,
+            },
+          }
+        );
       }
     }
 
@@ -881,7 +917,7 @@ apiRouter.post('/auth/heartbeat', requireAuth, async (req: AuthRequest, res: Res
       lastActivityAt: now.toISOString(),
       maxIdleSeconds: 900,
     });
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ error: 'Heartbeat update failed' });
   }
 });
@@ -889,7 +925,8 @@ apiRouter.post('/auth/heartbeat', requireAuth, async (req: AuthRequest, res: Res
 // Track page navigation & module visit endpoint
 apiRouter.post('/auth/track-activity', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { eventType, moduleName, pagePath, actionName, recordType, recordId, result, metadata } = req.body;
+    const { eventType, moduleName, pagePath, actionName, recordType, recordId, result, metadata } =
+      req.body;
 
     if (!req.user || !moduleName) {
       return res.status(400).json({ error: 'Module name is required' });
@@ -900,7 +937,7 @@ apiRouter.post('/auth/track-activity', requireAuth, async (req: AuthRequest, res
       sessionId: req.sessionId,
       eventType: eventType || 'Page View',
       moduleName,
-      pagePath: pagePath || `/${moduleName.toLowerCase()}`,
+      pagePath: pagePath || `/${String(moduleName).toLowerCase()}`,
       actionName: actionName || `Navigated to ${moduleName}`,
       recordType: recordType || null,
       recordId: recordId ? String(recordId) : null,
@@ -909,7 +946,7 @@ apiRouter.post('/auth/track-activity', requireAuth, async (req: AuthRequest, res
     });
 
     res.json({ success: true });
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ error: 'Failed to record activity' });
   }
 });
@@ -923,25 +960,27 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const match = await db
-      .select({ id: users.id, email: users.email, isActive: users.isActive })
-      .from(users)
-      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
-      .limit(1);
+    const matchedUser = await User.findOne({ email: cleanEmail })
+      .select({ id: 1, email: 1, isActive: 1, _id: 0 })
+      .lean();
 
     await logSecurityEvent({
       eventType: 'PASSWORD_RESET_REQUEST',
       email: cleanEmail,
-      userId: match.length > 0 ? match[0].id : null,
-      ipAddress: req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress,
+      userId: matchedUser ? matchedUser.id : null,
+      ipAddress:
+        req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress,
       userAgent: req.headers['user-agent'],
-      details: match.length > 0 ? `Password reset requested for ${cleanEmail}` : `Password reset requested for unknown email ${cleanEmail}`,
+      details: matchedUser
+        ? `Password reset requested for ${cleanEmail}`
+        : `Password reset requested for unknown email ${cleanEmail}`,
     });
 
-    if (match.length === 0 || !match[0].isActive) {
+    if (!matchedUser || !matchedUser.isActive) {
       return res.json({
         success: true,
-        message: 'If an active account matches that email address, a verification code has been generated.',
+        message:
+          'If an active account matches that email address, a verification code has been generated.',
       });
     }
 
@@ -972,7 +1011,9 @@ apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
     const { email, verificationCode, newPassword } = req.body;
 
     if (!email || !verificationCode || !newPassword) {
-      return res.status(400).json({ error: 'Email, verification code, and new password are required' });
+      return res
+        .status(400)
+        .json({ error: 'Email, verification code, and new password are required' });
     }
     if (String(newPassword).length < 6) {
       return res.status(400).json({ error: 'New password must be at least 6 characters long' });
@@ -983,78 +1024,87 @@ apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
 
     if (!pending || Date.now() > pending.expiresAt) {
       resetCodeStore.delete(cleanEmail);
-      return res.status(400).json({ error: 'Verification code expired or not found. Please request a new code.' });
+      return res
+        .status(400)
+        .json({ error: 'Verification code expired or not found. Please request a new code.' });
     }
 
     if (pending.attempts >= 5) {
       resetCodeStore.delete(cleanEmail);
-      return res.status(429).json({ error: 'Too many invalid verification attempts. Please request a new code.' });
+      return res
+        .status(429)
+        .json({ error: 'Too many invalid verification attempts. Please request a new code.' });
     }
 
     const submittedCode = String(verificationCode).trim();
     if (!verifyResetCode(submittedCode, pending.codeHash)) {
       pending.attempts += 1;
       resetCodeStore.set(cleanEmail, pending);
-      return res.status(400).json({ error: 'Invalid verification code. Please check your verification PIN and try again.' });
+      return res.status(400).json({
+        error: 'Invalid verification code. Please check your verification PIN and try again.',
+      });
     }
 
-    const match = await db
-      .select({ id: users.id, email: users.email })
-      .from(users)
-      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
-      .limit(1);
-    if (match.length === 0) {
+    const matchedUser = await User.findOne({ email: cleanEmail })
+      .select({ id: 1, email: 1, _id: 0 })
+      .lean();
+    if (!matchedUser) {
       resetCodeStore.delete(cleanEmail);
       return res.status(404).json({ error: 'User account not found' });
     }
 
     const newHash = hashPassword(String(newPassword));
-    await db
-      .update(users)
-      .set({
-        passwordHash: newHash,
-        failedLoginAttempts: 0,
-        lockoutUntil: null,
-        updatedAt: new Date(),
-      })
-      .where(eq(users.id, match[0].id));
+    await User.updateOne(
+      { id: matchedUser.id },
+      {
+        $set: {
+          passwordHash: newHash,
+          failedLoginAttempts: 0,
+          lockoutUntil: null,
+          updatedAt: new Date(),
+        },
+      }
+    );
 
     resetCodeStore.delete(cleanEmail);
 
     await logSecurityEvent({
       eventType: 'PASSWORD_RESET',
       email: cleanEmail,
-      userId: match[0].id,
+      userId: matchedUser.id,
       details: 'Password was updated successfully via verification code',
     });
 
-    res.json({ success: true, message: 'Password reset successfully! You can now sign in with your new password.' });
+    res.json({
+      success: true,
+      message: 'Password reset successfully! You can now sign in with your new password.',
+    });
   } catch (error: any) {
     console.error('Reset password error:', error);
     res.status(500).json({ error: 'Password reset failed' });
   }
 });
 
-
 // List users
-apiRouter.get('/users', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/users', requireAuth, async (_req: AuthRequest, res: Response) => {
   try {
-    const allUsers = await db
+    const allUsers = await User.find({})
       .select({
-        id: users.id,
-        uid: users.uid,
-        name: users.name,
-        email: users.email,
-        role: users.role,
-        designation: users.designation,
-        department: users.department,
-        region: users.region,
-        reportingManagerId: users.reportingManagerId,
-        phone: users.phone,
-        isActive: users.isActive,
+        _id: 0,
+        id: 1,
+        uid: 1,
+        name: 1,
+        email: 1,
+        role: 1,
+        designation: 1,
+        department: 1,
+        region: 1,
+        reportingManagerId: 1,
+        phone: 1,
+        isActive: 1,
       })
-      .from(users)
-      .orderBy(users.id);
+      .sort({ id: 1 })
+      .lean();
     res.json(allUsers);
   } catch (error: any) {
     console.error('Fetch users error:', error);
@@ -1063,34 +1113,55 @@ apiRouter.get('/users', requireAuth, async (req: AuthRequest, res: Response) => 
 });
 
 // Admin creates user
-apiRouter.post('/users', requireAuth, requirePermission('users.manage'), async (req: AuthRequest, res: Response) => {
-  try {
-    const { name, email, password, role, designation, phone, department, region, reportingManagerId } = req.body;
-    if (!name || typeof name !== 'string' || !name.trim() || !email || typeof email !== 'string' || !email.trim()) {
-      return res.status(400).json({ error: 'Name and email are required' });
-    }
+apiRouter.post(
+  '/users',
+  requireAuth,
+  requirePermission('users.manage'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const {
+        name,
+        email,
+        password,
+        role,
+        designation,
+        phone,
+        department,
+        region,
+        reportingManagerId,
+      } = req.body;
+      if (
+        !name ||
+        typeof name !== 'string' ||
+        !name.trim() ||
+        !email ||
+        typeof email !== 'string' ||
+        !email.trim()
+      ) {
+        return res.status(400).json({ error: 'Name and email are required' });
+      }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(cleanEmail)) {
-      return res.status(400).json({ error: 'Please enter a valid email address.' });
-    }
+      const cleanEmail = email.trim().toLowerCase();
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (!emailRegex.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
 
-    const existing = await db
-      .select({ id: users.id })
-      .from(users)
-      .where(sql`LOWER(${users.email}) = ${cleanEmail}`)
-      .limit(1);
-    if (existing.length > 0) {
-      return res.status(409).json({ error: 'A user account with this email address already exists.' });
-    }
+      const existing = await User.exists({ email: cleanEmail });
+      if (existing) {
+        return res
+          .status(409)
+          .json({ error: 'A user account with this email address already exists.' });
+      }
 
-    const resolvedRole: UserRole = VALID_ROLES.includes(role) ? role : 'executive';
-    const uid = `usr-${crypto.randomBytes(6).toString('hex')}`;
-    const passwordHash = password && String(password).length >= 8 ? hashPassword(String(password)) : null;
-    const [created] = await db
-      .insert(users)
-      .values({
+      const resolvedRole: UserRole = VALID_ROLES.includes(role) ? role : 'executive';
+      const uid = `usr-${crypto.randomBytes(6).toString('hex')}`;
+      const passwordHash =
+        password && String(password).length >= 8 ? hashPassword(String(password)) : null;
+      const newId = await getNextSequence('users');
+
+      const created = await User.create({
+        id: newId,
         uid,
         name: name.trim(),
         email: cleanEmail,
@@ -1100,137 +1171,169 @@ apiRouter.post('/users', requireAuth, requirePermission('users.manage'), async (
         phone: phone ? String(phone).trim() : null,
         department: department || 'Sales',
         region: region || 'Bengaluru HQ',
-        reportingManagerId: reportingManagerId ? parseInt(reportingManagerId, 10) : null,
+        reportingManagerId: parseOptionalInt(reportingManagerId),
         isActive: true,
-      })
-      .returning();
+      });
 
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'CREATE_USER',
-      entityType: 'USER',
-      entityId: String(created.id),
-      details: `Created new user ${created.name} (${created.email}) with role ${created.role}`,
-    });
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'CREATE_USER',
+        entityType: 'USER',
+        entityId: String(created.id),
+        details: `Created new user ${created.name} (${created.email}) with role ${created.role}`,
+      });
 
-    res.status(201).json(sanitizeUser(created));
-  } catch (error: any) {
-    if (error?.code === '23505' || error?.cause?.code === '23505') {
-      return res.status(409).json({ error: 'A user account with this email address already exists.' });
+      res.status(201).json(sanitizeUser(created));
+    } catch (error: any) {
+      if (isDuplicateKeyError(error)) {
+        return res
+          .status(409)
+          .json({ error: 'A user account with this email address already exists.' });
+      }
+      console.error('Create user error:', error);
+      res.status(500).json({ error: error.message || 'Failed to create user' });
     }
-    console.error('Create user error:', error);
-    res.status(500).json({ error: error.message || 'Failed to create user' });
   }
-});
+);
 
 // Admin updates user role, reporting manager, or active status
-apiRouter.patch('/users/:id', requireAuth, requirePermission('users.manage'), async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = parseInt(req.params.id, 10);
-    if (!Number.isFinite(userId)) {
-      return res.status(400).json({ error: 'Invalid user ID' });
+apiRouter.patch(
+  '/users/:id',
+  requireAuth,
+  requirePermission('users.manage'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const userId = parseNumericId(req.params.id);
+      if (!userId) {
+        return res.status(400).json({ error: 'Invalid user ID' });
+      }
+      const {
+        name,
+        role,
+        designation,
+        phone,
+        department,
+        region,
+        reportingManagerId,
+        isActive,
+        customPermissions,
+      } = req.body;
+
+      if (role !== undefined && !VALID_ROLES.includes(role)) {
+        return res.status(400).json({ error: 'Invalid role specified' });
+      }
+
+      const updateFields: Record<string, any> = { updatedAt: new Date() };
+      if (name !== undefined) updateFields.name = String(name).trim();
+      if (role !== undefined) updateFields.role = role;
+      if (designation !== undefined)
+        updateFields.designation = designation ? String(designation).trim() : null;
+      if (phone !== undefined) updateFields.phone = phone;
+      if (department !== undefined) updateFields.department = department;
+      if (region !== undefined) updateFields.region = region;
+      if (reportingManagerId !== undefined)
+        updateFields.reportingManagerId = parseOptionalInt(reportingManagerId);
+      if (isActive !== undefined) updateFields.isActive = Boolean(isActive);
+      if (customPermissions !== undefined) {
+        updateFields.customPermissions =
+          typeof customPermissions === 'string'
+            ? customPermissions
+            : JSON.stringify(customPermissions);
+      }
+
+      const updated = await User.findOneAndUpdate(
+        { id: userId },
+        { $set: updateFields },
+        { new: true }
+      ).lean();
+
+      if (!updated) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'UPDATE_USER',
+        entityType: 'USER',
+        entityId: String(userId),
+        details: `Updated user ${updated.name}: role=${updated.role}, isActive=${updated.isActive}`,
+      });
+
+      res.json(sanitizeUser(updated));
+    } catch (error: any) {
+      console.error('Update user error:', error);
+      res.status(500).json({ error: 'Failed to update user' });
     }
-    const { name, role, designation, phone, department, region, reportingManagerId, isActive, customPermissions } = req.body;
-
-    if (role !== undefined && !VALID_ROLES.includes(role)) {
-      return res.status(400).json({ error: 'Invalid role specified' });
-    }
-
-    const [updated] = await db
-      .update(users)
-      .set({
-        ...(name !== undefined && { name: String(name).trim() }),
-        ...(role !== undefined && { role }),
-        ...(designation !== undefined && { designation: designation ? String(designation).trim() : null }),
-        ...(phone !== undefined && { phone }),
-        ...(department !== undefined && { department }),
-        ...(region !== undefined && { region }),
-        ...(reportingManagerId !== undefined && { reportingManagerId: reportingManagerId ? parseInt(reportingManagerId, 10) : null }),
-        ...(isActive !== undefined && { isActive }),
-        ...(customPermissions !== undefined && { customPermissions: typeof customPermissions === 'string' ? customPermissions : JSON.stringify(customPermissions) }),
-        updatedAt: new Date(),
-      })
-      .where(eq(users.id, userId))
-      .returning();
-
-    if (!updated) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'UPDATE_USER',
-      entityType: 'USER',
-      entityId: String(userId),
-      details: `Updated user ${updated.name}: role=${updated.role}, isActive=${updated.isActive}`,
-    });
-
-    res.json(sanitizeUser(updated));
-  } catch (error: any) {
-    console.error('Update user error:', error);
-    res.status(500).json({ error: 'Failed to update user' });
   }
-});
+);
 
 // ----------------------------------------------------
 // PERMISSION MATRIX ENDPOINTS
 // ----------------------------------------------------
 
-apiRouter.get('/permissions/matrix', requireAuth, requirePermission('settings.manage'), async (req: AuthRequest, res: Response) => {
-  try {
-    const all = await db.select().from(rolePermissions).orderBy(rolePermissions.role, rolePermissions.permission);
-    res.json(all);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to fetch permission matrix' });
-  }
-});
-
-apiRouter.patch('/permissions/matrix', requireAuth, requirePermission('settings.manage'), async (req: AuthRequest, res: Response) => {
-  try {
-    const { role, permission, granted } = req.body;
-    if (!role || !permission || granted === undefined) {
-      return res.status(400).json({ error: 'Role, permission, and granted boolean required' });
+apiRouter.get(
+  '/permissions/matrix',
+  requireAuth,
+  requirePermission('settings.manage'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const all = await RolePermission.find({}).sort({ role: 1, permission: 1 }).lean();
+      res.json(all.map((r) => cleanDoc(r)));
+    } catch {
+      res.status(500).json({ error: 'Failed to fetch permission matrix' });
     }
-
-    const existing = await db
-      .select()
-      .from(rolePermissions)
-      .where(and(eq(rolePermissions.role, role), eq(rolePermissions.permission, permission)));
-
-    let record;
-    if (existing.length > 0) {
-      const [upd] = await db
-        .update(rolePermissions)
-        .set({ granted })
-        .where(eq(rolePermissions.id, existing[0].id))
-        .returning();
-      record = upd;
-    } else {
-      const [ins] = await db
-        .insert(rolePermissions)
-        .values({ role, permission, granted })
-        .returning();
-      record = ins;
-    }
-
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'UPDATE_PERMISSION',
-      entityType: 'PERMISSION',
-      details: `Changed permission '${permission}' for role '${role}' to ${granted}`,
-    });
-
-    res.json(record);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to update permission matrix' });
   }
-});
+);
+
+apiRouter.patch(
+  '/permissions/matrix',
+  requireAuth,
+  requirePermission('settings.manage'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { role, permission, granted } = req.body;
+      if (!role || !permission || granted === undefined) {
+        return res.status(400).json({ error: 'Role, permission, and granted boolean required' });
+      }
+
+      const existing = await RolePermission.findOne({ role, permission }).lean();
+      let record;
+      if (existing) {
+        record = await RolePermission.findOneAndUpdate(
+          { id: existing.id },
+          { $set: { granted: Boolean(granted) } },
+          { new: true }
+        ).lean();
+      } else {
+        const id = await getNextSequence('role_permissions');
+        const created = await RolePermission.create({
+          id,
+          role: String(role),
+          permission: String(permission),
+          granted: Boolean(granted),
+        });
+        record = created.toObject();
+      }
+
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'UPDATE_PERMISSION',
+        entityType: 'PERMISSION',
+        details: `Changed permission '${permission}' for role '${role}' to ${granted}`,
+      });
+
+      res.json(cleanDoc(record));
+    } catch {
+      res.status(500).json({ error: 'Failed to update permission matrix' });
+    }
+  }
+);
 
 // ----------------------------------------------------
 // ROLE-AWARE DASHBOARDS
@@ -1239,6 +1342,7 @@ apiRouter.patch('/permissions/matrix', requireAuth, requirePermission('settings.
 apiRouter.get('/dashboard/metrics', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const today = new Date().toISOString().split('T')[0];
+    const todayStart = new Date(`${today}T00:00:00.000Z`);
     const userRole = req.user?.role || 'executive';
     const userId = req.user?.id || 0;
 
@@ -1247,195 +1351,180 @@ apiRouter.get('/dashboard/metrics', requireAuth, async (req: AuthRequest, res: R
       subordinateIds = await getSubordinateUserIds(userId);
     }
 
-    // Role-specific lead count
-    let leadCountWhere = sql`true`;
+    const leadFilter: Record<string, any> = {};
     if (userRole === 'executive') {
-      leadCountWhere = sql`${leads.assignedUserId} = ${userId} OR ${leads.createdById} = ${userId}`;
+      leadFilter.$or = [{ assignedUserId: userId }, { createdById: userId }];
     } else if (userRole === 'manager') {
-      leadCountWhere = inArray(leads.assignedUserId, subordinateIds);
+      leadFilter.assignedUserId = { $in: subordinateIds };
     }
 
-    const [leadStats] = await db
-      .select({
-        total: sql<number>`count(*)::int`,
-        newCount: sql<number>`count(case when status = 'New' then 1 end)::int`,
-      })
-      .from(leads)
-      .where(leadCountWhere);
-
-    // Site visits count
-    let visitWhere = sql`true`;
+    const visitFilter: Record<string, any> = {};
     if (userRole === 'executive') {
-      visitWhere = eq(siteVisits.assignedUserId, userId);
+      visitFilter.assignedUserId = userId;
     } else if (userRole === 'manager') {
-      visitWhere = inArray(siteVisits.assignedUserId, subordinateIds);
+      visitFilter.assignedUserId = { $in: subordinateIds };
     }
 
-    const [visitStats] = await db
-      .select({
-        todayVisits: sql<number>`count(case when visit_date = ${today} then 1 end)::int`,
-        completedVisits: sql<number>`count(case when status = 'Completed' then 1 end)::int`,
-      })
-      .from(siteVisits)
-      .where(visitWhere);
-
-    // Follow-ups count
-    let followUpWhere = sql`true`;
+    const followUpFilter: Record<string, any> = {};
     if (userRole === 'executive') {
-      followUpWhere = eq(followUps.assignedUserId, userId);
+      followUpFilter.assignedUserId = userId;
     } else if (userRole === 'manager') {
-      followUpWhere = inArray(followUps.assignedUserId, subordinateIds);
+      followUpFilter.assignedUserId = { $in: subordinateIds };
     }
 
-    const [followUpStats] = await db
-      .select({
-        pending: sql<number>`count(case when status = 'Pending' then 1 end)::int`,
-      })
-      .from(followUps)
-      .where(followUpWhere);
-
-    // Enquiries count
-    let enqWhere = sql`true`;
+    const enqFilter: Record<string, any> = {};
     if (userRole === 'engineer') {
-      enqWhere = sql`${enquiries.assignedEngineerId} = ${userId} OR ${enquiries.technicalReviewStatus} = 'Pending Review'`;
+      enqFilter.$or = [
+        { assignedEngineerId: userId },
+        { technicalReviewStatus: 'Pending Review' },
+      ];
     }
 
-    const [enquiryStats] = await db
-      .select({
-        total: sql<number>`count(*)::int`,
-        pendingReview: sql<number>`count(case when technical_review_status = 'Pending Review' then 1 end)::int`,
-        incomplete: sql<number>`count(case when technical_review_status = 'Incomplete Specs' or technical_review_status = 'Needs Clarification' then 1 end)::int`,
-      })
-      .from(enquiries)
-      .where(enqWhere);
-
-    // Quotations count
-    let quoteWhere = sql`true`;
+    const quoteFilter: Record<string, any> = {};
     if (userRole === 'executive') {
-      quoteWhere = eq(quotations.assignedUserId, userId);
+      quoteFilter.assignedUserId = userId;
     } else if (userRole === 'manager') {
-      quoteWhere = inArray(quotations.assignedUserId, subordinateIds);
+      quoteFilter.assignedUserId = { $in: subordinateIds };
     }
 
-    const [quotationStats] = await db
-      .select({
-        submitted: sql<number>`count(case when status = 'Submitted' or status = 'Negotiation' then 1 end)::int`,
-        underApproval: sql<number>`count(case when status = 'Under Approval' then 1 end)::int`,
-        won: sql<number>`count(case when status = 'Order Won' then 1 end)::int`,
-        lost: sql<number>`count(case when status = 'Order Lost' then 1 end)::int`,
-        totalValue: sql<number>`coalesce(sum(quotation_amount), 0)::float`,
-        wonValue: sql<number>`coalesce(sum(case when status = 'Order Won' then quotation_amount else 0 end), 0)::float`,
-      })
-      .from(quotations)
-      .where(quoteWhere);
+    const callFilter: Record<string, any> =
+      userRole === 'telecaller' ? { callerId: userId } : {};
 
-    // Telecaller specific call stats
-    const [callStats] = await db
-      .select({
-        callsToday: sql<number>`count(case when created_at >= current_date then 1 end)::int`,
-        callbacksDue: sql<number>`count(case when next_callback_date <= ${today} then 1 end)::int`,
-      })
-      .from(callLogs)
-      .where(userRole === 'telecaller' ? eq(callLogs.callerId, userId) : sql`true`);
+    const [
+      totalLeads,
+      newLeads,
+      todaySiteVisitsCount,
+      completedSiteVisits,
+      pendingFollowUps,
+      totalEnquiries,
+      pendingTechnicalReviews,
+      incompleteSpecsCount,
+      quoteAgg,
+      callsMadeToday,
+      callbacksDue,
+      statusDist,
+      recentLeadsDocs,
+      upcomingFollowUpsDocs,
+      todayVisitsDocs,
+    ] = await Promise.all([
+      Lead.countDocuments(leadFilter),
+      Lead.countDocuments({ ...leadFilter, status: 'New' }),
+      SiteVisit.countDocuments({ ...visitFilter, visitDate: today }),
+      SiteVisit.countDocuments({ ...visitFilter, status: 'Completed' }),
+      FollowUp.countDocuments({ ...followUpFilter, status: 'Pending' }),
+      Enquiry.countDocuments(enqFilter),
+      Enquiry.countDocuments({ ...enqFilter, technicalReviewStatus: 'Pending Review' }),
+      Enquiry.countDocuments({
+        ...enqFilter,
+        technicalReviewStatus: { $in: ['Incomplete Specs', 'Needs Clarification'] },
+      }),
+      Quotation.aggregate([
+        { $match: quoteFilter },
+        {
+          $group: {
+            _id: null,
+            submitted: {
+              $sum: { $cond: [{ $in: ['$status', ['Submitted', 'Negotiation']] }, 1, 0] },
+            },
+            underApproval: {
+              $sum: { $cond: [{ $eq: ['$status', 'Under Approval'] }, 1, 0] },
+            },
+            won: { $sum: { $cond: [{ $eq: ['$status', 'Order Won'] }, 1, 0] } },
+            lost: { $sum: { $cond: [{ $eq: ['$status', 'Order Lost'] }, 1, 0] } },
+            totalValue: { $sum: { $ifNull: ['$quotationAmount', 0] } },
+            wonValue: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'Order Won'] },
+                  { $ifNull: ['$quotationAmount', 0] },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
+      CallLog.countDocuments({ ...callFilter, createdAt: { $gte: todayStart } }),
+      CallLog.countDocuments({ ...callFilter, nextCallbackDate: { $lte: today, $ne: null } }),
+      Lead.aggregate([
+        { $match: leadFilter },
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $project: { _id: 0, status: '$_id', count: 1 } },
+      ]),
+      Lead.find(leadFilter).sort({ createdAt: -1 }).limit(5).lean(),
+      FollowUp.find({ ...followUpFilter, status: 'Pending' })
+        .sort({ dueDate: 1 })
+        .limit(5)
+        .lean(),
+      SiteVisit.find({ ...visitFilter, visitDate: today }).sort({ visitTime: 1 }).lean(),
+    ]);
 
-    // Status distribution
-    const statusDist = await db
-      .select({
-        status: leads.status,
-        count: sql<number>`count(*)::int`,
-      })
-      .from(leads)
-      .where(leadCountWhere)
-      .groupBy(leads.status);
+    const quotationStats = quoteAgg[0] || {
+      submitted: 0,
+      underApproval: 0,
+      won: 0,
+      lost: 0,
+      totalValue: 0,
+      wonValue: 0,
+    };
 
-    // Recent leads
-    const recentLeads = await db
-      .select()
-      .from(leads)
-      .where(leadCountWhere)
-      .orderBy(desc(leads.createdAt))
-      .limit(5);
-
-    // Upcoming follow ups
-    const upcomingFollowUps = await db
-      .select()
-      .from(followUps)
-      .where(and(eq(followUps.status, 'Pending'), followUpWhere))
-      .orderBy(asc(followUps.dueDate))
-      .limit(5);
-
-    // Today's site visits
-    const todayVisits = await db
-      .select()
-      .from(siteVisits)
-      .where(and(eq(siteVisits.visitDate, today), visitWhere))
-      .orderBy(asc(siteVisits.visitTime));
-
-    // Role-specific extras
     let assignedEnquiries: any[] = [];
     if (userRole === 'engineer' || userRole === 'admin') {
-      assignedEnquiries = await db
-        .select()
-        .from(enquiries)
-        .where(userRole === 'engineer' ? eq(enquiries.assignedEngineerId, userId) : sql`true`)
-        .orderBy(desc(enquiries.createdAt))
-        .limit(5);
+      const docs = await Enquiry.find(userRole === 'engineer' ? { assignedEngineerId: userId } : {})
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean();
+      assignedEnquiries = docs.map((d) => cleanDoc(d));
     }
 
     let pendingQuotesForReview: any[] = [];
     if (userRole === 'manager' || userRole === 'admin') {
-      pendingQuotesForReview = await db
-        .select()
-        .from(quotations)
-        .where(eq(quotations.status, 'Under Approval'))
-        .orderBy(desc(quotations.createdAt))
-        .limit(5);
+      const docs = await Quotation.find({ status: 'Under Approval' })
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean();
+      pendingQuotesForReview = docs.map((d) => cleanDoc(d));
     }
 
     let recentCalls: any[] = [];
     if (userRole === 'telecaller' || userRole === 'admin') {
-      recentCalls = await db
-        .select()
-        .from(callLogs)
-        .where(userRole === 'telecaller' ? eq(callLogs.callerId, userId) : sql`true`)
-        .orderBy(desc(callLogs.createdAt))
-        .limit(5);
+      const docs = await CallLog.find(userRole === 'telecaller' ? { callerId: userId } : {})
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean();
+      recentCalls = docs.map((d) => cleanDoc(d));
     }
 
     let recentAudit: any[] = [];
     if (userRole === 'admin' || userRole === 'director') {
-      recentAudit = await db
-        .select()
-        .from(auditLogs)
-        .orderBy(desc(auditLogs.createdAt))
-        .limit(6);
+      const docs = await AuditLog.find({}).sort({ createdAt: -1 }).limit(6).lean();
+      recentAudit = docs.map((d) => cleanDoc(d));
     }
 
     res.json({
       role: userRole,
       metrics: {
-        totalLeads: leadStats?.total || 0,
-        newLeads: leadStats?.newCount || 0,
-        todaySiteVisits: visitStats?.todayVisits || 0,
-        completedSiteVisits: visitStats?.completedVisits || 0,
-        pendingFollowUps: followUpStats?.pending || 0,
-        totalEnquiries: enquiryStats?.total || 0,
-        quotationsSubmitted: quotationStats?.submitted || 0,
-        ordersWon: quotationStats?.won || 0,
-        ordersLost: quotationStats?.lost || 0,
-        totalQuotationValue: quotationStats?.totalValue || 0,
-        confirmedOrderValue: quotationStats?.wonValue || 0,
-        // Role specific
-        callsMadeToday: callStats?.callsToday || 0,
-        callbacksDue: callStats?.callbacksDue || 0,
-        pendingTechnicalReviews: enquiryStats?.pendingReview || 0,
-        incompleteSpecsCount: enquiryStats?.incomplete || 0,
-        quotesAwaitingApproval: quotationStats?.underApproval || 0,
+        totalLeads,
+        newLeads,
+        todaySiteVisits: todaySiteVisitsCount,
+        completedSiteVisits,
+        pendingFollowUps,
+        totalEnquiries,
+        quotationsSubmitted: quotationStats.submitted,
+        ordersWon: quotationStats.won,
+        ordersLost: quotationStats.lost,
+        totalQuotationValue: quotationStats.totalValue,
+        confirmedOrderValue: quotationStats.wonValue,
+        callsMadeToday,
+        callbacksDue,
+        pendingTechnicalReviews,
+        incompleteSpecsCount,
+        quotesAwaitingApproval: quotationStats.underApproval,
       },
       statusDistribution: statusDist,
-      recentLeads,
-      upcomingFollowUps,
-      todayVisits,
+      recentLeads: recentLeadsDocs.map((d) => cleanDoc(d)),
+      upcomingFollowUps: upcomingFollowUpsDocs.map((d) => cleanDoc(d)),
+      todayVisits: todayVisitsDocs.map((d) => cleanDoc(d)),
       assignedEnquiries,
       pendingQuotesForReview,
       recentCallLogs: recentCalls,
@@ -1453,114 +1542,113 @@ apiRouter.get('/dashboard/metrics', requireAuth, async (req: AuthRequest, res: R
 
 apiRouter.get('/leads', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { search, status, source, location, assignedTo, startDate, endDate, sort, order } = req.query;
+    const { search, status, source, location, assignedTo, startDate, endDate, sort, order } =
+      req.query;
     const userRole = req.user?.role;
     const userId = req.user?.id || 0;
 
-    const conditions = [];
+    const andConditions: Record<string, any>[] = [];
 
-    // Backend Role Scoping (Requirement 2 & Acceptance Test 1 & 2)
     if (userRole === 'executive') {
-      // Sales Executive sees only their assigned leads or leads created by them
-      conditions.push(
-        or(
-          eq(leads.assignedUserId, userId),
-          eq(leads.createdById, userId)
-        )
-      );
+      andConditions.push({ $or: [{ assignedUserId: userId }, { createdById: userId }] });
     } else if (userRole === 'manager') {
-      // Sales Manager sees team leads (assigned to reporting subordinates or themselves)
       const subordinateIds = await getSubordinateUserIds(userId);
-      conditions.push(inArray(leads.assignedUserId, subordinateIds));
+      andConditions.push({ assignedUserId: { $in: subordinateIds } });
     } else if (userRole === 'customer') {
-      // Customer sees only their own company or customer record
-      conditions.push(
-        or(
-          like(leads.customerName, `%${req.user?.name}%`),
-          eq(leads.email, req.user?.email || '')
-        )
-      );
+      const nameRegex = new RegExp(escapeRegex(req.user?.name || ''), 'i');
+      andConditions.push({
+        $or: [{ customerName: nameRegex }, { email: (req.user?.email || '').toLowerCase() }],
+      });
     }
 
     if (search) {
-      const q = `%${String(search).trim()}%`;
-      conditions.push(
-        or(
-          like(leads.customerName, q),
-          like(leads.mobileNumber, q),
-          like(leads.projectName, q),
-          like(leads.leadNumber, q),
-          like(leads.companyName, q)
-        )
-      );
+      const regex = new RegExp(escapeRegex(String(search).trim()), 'i');
+      andConditions.push({
+        $or: [
+          { customerName: regex },
+          { mobileNumber: regex },
+          { projectName: regex },
+          { leadNumber: regex },
+          { companyName: regex },
+        ],
+      });
     }
 
     if (status && status !== 'all') {
-      conditions.push(eq(leads.status, String(status)));
+      andConditions.push({ status: String(status) });
     }
-
     if (source && source !== 'all') {
-      conditions.push(eq(leads.leadSource, String(source)));
+      andConditions.push({ leadSource: String(source) });
     }
-
     if (location && location !== 'all') {
-      conditions.push(like(leads.projectLocation, `%${String(location)}%`));
+      andConditions.push({ projectLocation: new RegExp(escapeRegex(String(location)), 'i') });
     }
-
     if (assignedTo && assignedTo !== 'all') {
-      conditions.push(eq(leads.assignedUserId, parseInt(String(assignedTo), 10)));
+      const parsedAssigned = parseNumericId(String(assignedTo));
+      if (parsedAssigned) {
+        andConditions.push({ assignedUserId: parsedAssigned });
+      }
+    }
+    if (startDate) {
+      const bounds = getUtcDayBounds(String(startDate));
+      if (bounds) andConditions.push({ createdAt: { $gte: bounds.start } });
+    }
+    if (endDate) {
+      const bounds = getUtcDayBounds(String(endDate));
+      if (bounds) andConditions.push({ createdAt: { $lte: bounds.end } });
     }
 
-    if (startDate && /^\d{4}-\d{2}-\d{2}$/.test(String(startDate))) {
-      conditions.push(sql`DATE(${leads.createdAt}) >= ${String(startDate)}::date`);
-    }
+    const filter = andConditions.length > 0 ? { $and: andConditions } : {};
+    const sortDir = order === 'asc' ? 1 : -1;
+    const sortField =
+      sort === 'customerName' ? 'customerName' : sort === 'status' ? 'status' : 'createdAt';
 
-    if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(String(endDate))) {
-      conditions.push(sql`DATE(${leads.createdAt}) <= ${String(endDate)}::date`);
-    }
+    const docs = await Lead.find(filter)
+      .sort({ [sortField]: sortDir })
+      .lean();
+    const userMap = await getUserSummaryMap(docs.map((l) => l.assignedUserId));
 
-    let query = db
-      .select({
-        lead: leads,
-        assignedUser: {
-          id: users.id,
-          name: users.name,
-          email: users.email,
-          role: users.role,
-        },
+    res.json(
+      docs.map((l) => {
+        const u = l.assignedUserId ? userMap.get(l.assignedUserId) : undefined;
+        return {
+          ...cleanDoc(l),
+          assignedUser: u
+            ? { id: u.id, name: u.name, email: u.email, role: u.role }
+            : null,
+        };
       })
-      .from(leads)
-      .leftJoin(users, eq(leads.assignedUserId, users.id));
-
-    if (conditions.length > 0) {
-      query = query.where(and(...conditions)) as any;
-    }
-
-    const sortOrder = order === 'asc' ? asc : desc;
-    if (sort === 'customerName') {
-      query = query.orderBy(sortOrder(leads.customerName)) as any;
-    } else if (sort === 'status') {
-      query = query.orderBy(sortOrder(leads.status)) as any;
-    } else {
-      query = query.orderBy(sortOrder(leads.createdAt)) as any;
-    }
-
-    const results = await query;
-    res.json(results.map((r) => ({ ...r.lead, assignedUser: r.assignedUser })));
+    );
   } catch (error: any) {
     console.error('Fetch leads error:', error);
     res.status(500).json({ error: 'Failed to retrieve leads' });
   }
 });
 
-// Get single lead with IDOR ownership validation (Acceptance Test 1)
+// Check duplicate phone (MUST be declared before /leads/:id)
+apiRouter.get('/leads/check-duplicate', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { mobile } = req.query;
+    if (!mobile) return res.json({ duplicate: false });
+    const existing = await Lead.findOne({ mobileNumber: String(mobile).trim() }).lean();
+    res.json({
+      duplicate: Boolean(existing),
+      lead: existing ? cleanDoc(existing) : null,
+    });
+  } catch {
+    res.status(500).json({ error: 'Duplicate check failed' });
+  }
+});
+
+// Get single lead with IDOR ownership validation
 apiRouter.get('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const leadId = parseInt(req.params.id, 10);
-    const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
+    const leadId = parseNumericId(req.params.id);
+    if (!leadId) return res.status(400).json({ error: 'Invalid lead ID' });
+
+    const lead = await Lead.findOne({ id: leadId }).lean();
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
-    // IDOR verification
     if (req.user?.role === 'executive') {
       if (lead.assignedUserId !== req.user.id && lead.createdById !== req.user.id) {
         return res.status(403).json({
@@ -1576,211 +1664,242 @@ apiRouter.get('/leads/:id', requireAuth, async (req: AuthRequest, res: Response)
       }
     }
 
-    // Fetch related records
-    const visits = await db.select().from(siteVisits).where(eq(siteVisits.leadId, leadId)).orderBy(desc(siteVisits.visitDate));
-    const enqs = await db.select().from(enquiries).where(eq(enquiries.leadId, leadId)).orderBy(desc(enquiries.createdAt));
-    const quotes = await db.select().from(quotations).where(eq(quotations.leadId, leadId)).orderBy(desc(quotations.createdAt));
-    const flws = await db.select().from(followUps).where(eq(followUps.leadId, leadId)).orderBy(desc(followUps.dueDate));
-    const calls = await db.select().from(callLogs).where(eq(callLogs.leadId, leadId)).orderBy(desc(callLogs.createdAt));
+    const [visits, enqs, quotes, flws, calls] = await Promise.all([
+      SiteVisit.find({ leadId }).sort({ visitDate: -1 }).lean(),
+      Enquiry.find({ leadId }).sort({ createdAt: -1 }).lean(),
+      Quotation.find({ leadId }).sort({ createdAt: -1 }).lean(),
+      FollowUp.find({ leadId }).sort({ dueDate: -1 }).lean(),
+      CallLog.find({ leadId }).sort({ createdAt: -1 }).lean(),
+    ]);
 
     res.json({
-      ...lead,
-      siteVisits: visits,
-      enquiries: enqs,
-      quotations: quotes,
-      followUps: flws,
-      callLogs: calls,
+      ...cleanDoc(lead),
+      siteVisits: visits.map((v) => cleanDoc(v)),
+      enquiries: enqs.map((e) => cleanDoc(e)),
+      quotations: quotes.map((q) => cleanDoc(q)),
+      followUps: flws.map((f) => cleanDoc(f)),
+      callLogs: calls.map((c) => cleanDoc(c)),
     });
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ error: 'Failed to retrieve lead details' });
   }
 });
 
-// Check duplicate phone
-apiRouter.get('/leads/check-duplicate', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    const { mobile } = req.query;
-    if (!mobile) return res.json({ duplicate: false });
-    const existing = await db
-      .select()
-      .from(leads)
-      .where(eq(leads.mobileNumber, String(mobile).trim()));
-    res.json({
-      duplicate: existing.length > 0,
-      lead: existing[0] || null,
-    });
-  } catch (error: any) {
-    res.status(500).json({ error: 'Duplicate check failed' });
-  }
-});
-
 // Create lead
-apiRouter.post('/leads', requireAuth, requirePermission('leads.create'), async (req: AuthRequest, res: Response) => {
-  try {
-    const body = req.body;
-    if (!body.customerName || !body.mobileNumber || !body.projectName) {
-      return res.status(400).json({ error: 'Customer name, mobile number, and project name are required' });
-    }
+apiRouter.post(
+  '/leads',
+  requireAuth,
+  requirePermission('leads.create'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const body = req.body;
+      if (!body.customerName || !body.mobileNumber || !body.projectName) {
+        return res
+          .status(400)
+          .json({ error: 'Customer name, mobile number, and project name are required' });
+      }
 
-    const leadNumber = await generateCode('LD', 'leads', 'lead_number');
+      const leadNumber = await generateCode('LD', 'leads');
+      const newId = await getNextSequence('leads');
 
-    const [newLead] = await db
-      .insert(leads)
-      .values({
+      const newLeadDoc = await Lead.create({
+        id: newId,
         leadNumber,
-        customerName: body.customerName,
+        customerName: String(body.customerName).trim(),
         companyName: body.companyName || null,
         contactPerson: body.contactPerson || null,
-        mobileNumber: body.mobileNumber,
+        mobileNumber: String(body.mobileNumber).trim(),
         email: body.email || null,
-        projectName: body.projectName,
+        projectName: String(body.projectName).trim(),
         projectLocation: body.projectLocation || 'Bengaluru',
         leadSource: body.leadSource || (req.user?.role === 'telecaller' ? 'Telecalling' : 'Website'),
         buildingType: body.buildingType || 'Residential',
-        numberOfFloors: body.numberOfFloors ? parseInt(body.numberOfFloors, 10) : 4,
-        requiredLiftQty: body.requiredLiftQty ? parseInt(body.requiredLiftQty, 10) : 1,
-        estimatedBudget: body.estimatedBudget ? parseFloat(body.estimatedBudget) : null,
-        assignedUserId: body.assignedUserId ? parseInt(body.assignedUserId, 10) : req.user?.id,
+        numberOfFloors: parseOptionalInt(body.numberOfFloors) ?? 4,
+        requiredLiftQty: parseOptionalInt(body.requiredLiftQty) ?? 1,
+        estimatedBudget: parseOptionalFloat(body.estimatedBudget),
+        assignedUserId: parseOptionalInt(body.assignedUserId) ?? req.user?.id ?? null,
         status: body.status || 'New',
         nextFollowUpDate: body.nextFollowUpDate || null,
         notes: body.notes || null,
-        createdById: req.user?.id,
-      })
-      .returning();
-
-    // Auto follow-up
-    if (body.nextFollowUpDate) {
-      const flwCode = await generateCode('FLW', 'follow_ups', 'follow_up_number');
-      await db.insert(followUps).values({
-        followUpNumber: flwCode,
-        leadId: newLead.id,
-        customerName: newLead.customerName,
-        projectName: newLead.projectName,
-        assignedUserId: newLead.assignedUserId,
-        dueDate: body.nextFollowUpDate,
-        followUpNotes: `Initial follow-up for lead ${newLead.leadNumber}`,
-        nextAction: 'Call customer to understand elevator specifications',
-        status: 'Pending',
-        createdById: req.user?.id,
+        createdById: req.user?.id ?? null,
       });
+      const newLead = cleanDoc(newLeadDoc);
+
+      if (body.nextFollowUpDate) {
+        const flwCode = await generateCode('FLW', 'follow_ups');
+        const flwId = await getNextSequence('follow_ups');
+        await FollowUp.create({
+          id: flwId,
+          followUpNumber: flwCode,
+          leadId: newLead.id,
+          customerName: newLead.customerName,
+          projectName: newLead.projectName,
+          assignedUserId: newLead.assignedUserId,
+          dueDate: body.nextFollowUpDate,
+          followUpNotes: `Initial follow-up for lead ${newLead.leadNumber}`,
+          nextAction: 'Call customer to understand elevator specifications',
+          status: 'Pending',
+          createdById: req.user?.id ?? null,
+        });
+      }
+
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'CREATE_LEAD',
+        entityType: 'LEAD',
+        entityId: String(newLead.id),
+        details: `Created lead ${newLead.leadNumber} for ${newLead.customerName}`,
+      });
+
+      res.status(201).json(newLead);
+    } catch (error: any) {
+      console.error('Create lead error:', error);
+      res.status(500).json({ error: error.message || 'Failed to create lead' });
     }
-
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'CREATE_LEAD',
-      entityType: 'LEAD',
-      entityId: String(newLead.id),
-      details: `Created lead ${newLead.leadNumber} for ${newLead.customerName}`,
-    });
-
-    res.status(201).json(newLead);
-  } catch (error: any) {
-    console.error('Create lead error:', error);
-    res.status(500).json({ error: error.message || 'Failed to create lead' });
   }
-});
+);
 
 // Update lead
-apiRouter.patch('/leads/:id', requireAuth, requirePermission('leads.update'), async (req: AuthRequest, res: Response) => {
-  try {
-    const leadId = parseInt(req.params.id, 10);
-    const body = req.body;
+apiRouter.patch(
+  '/leads/:id',
+  requireAuth,
+  requirePermission('leads.update'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const leadId = parseNumericId(req.params.id);
+      if (!leadId) return res.status(400).json({ error: 'Invalid lead ID' });
+      const body = req.body;
 
-    const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
-    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+      const lead = await Lead.findOne({ id: leadId }).lean();
+      if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
-    // IDOR ownership check
-    if (req.user?.role === 'executive') {
-      if (lead.assignedUserId !== req.user.id && lead.createdById !== req.user.id) {
-        return res.status(403).json({ error: 'Access Denied: Cannot modify another executive’s lead' });
+      if (req.user?.role === 'executive') {
+        if (lead.assignedUserId !== req.user.id && lead.createdById !== req.user.id) {
+          return res
+            .status(403)
+            .json({ error: 'Access Denied: Cannot modify another executive’s lead' });
+        }
       }
-    }
 
-    // Role check for assigning leads (only admin & manager can reassign)
-    if (body.assignedUserId && body.assignedUserId !== lead.assignedUserId) {
-      if (req.user?.role !== 'admin' && req.user?.role !== 'manager') {
-        return res.status(403).json({ error: 'Only Sales Managers and Admins can assign leads' });
+      if (body.assignedUserId && parseOptionalInt(body.assignedUserId) !== lead.assignedUserId) {
+        if (req.user?.role !== 'admin' && req.user?.role !== 'manager') {
+          return res
+            .status(403)
+            .json({ error: 'Only Sales Managers and Admins can assign leads' });
+        }
       }
+
+      const updateFields: Record<string, any> = { updatedAt: new Date() };
+      if (body.customerName) updateFields.customerName = String(body.customerName).trim();
+      if (body.companyName !== undefined) updateFields.companyName = body.companyName;
+      if (body.contactPerson !== undefined) updateFields.contactPerson = body.contactPerson;
+      if (body.mobileNumber) updateFields.mobileNumber = String(body.mobileNumber).trim();
+      if (body.email !== undefined) updateFields.email = body.email;
+      if (body.projectName) updateFields.projectName = String(body.projectName).trim();
+      if (body.projectLocation) updateFields.projectLocation = body.projectLocation;
+      if (body.leadSource) updateFields.leadSource = body.leadSource;
+      if (body.buildingType) updateFields.buildingType = body.buildingType;
+      if (body.numberOfFloors !== undefined)
+        updateFields.numberOfFloors = parseOptionalInt(body.numberOfFloors);
+      if (body.requiredLiftQty !== undefined)
+        updateFields.requiredLiftQty = parseOptionalInt(body.requiredLiftQty) ?? 1;
+      if (body.estimatedBudget !== undefined)
+        updateFields.estimatedBudget = parseOptionalFloat(body.estimatedBudget);
+      if (body.assignedUserId !== undefined)
+        updateFields.assignedUserId = parseOptionalInt(body.assignedUserId);
+      if (body.status) updateFields.status = body.status;
+      if (body.nextFollowUpDate !== undefined) updateFields.nextFollowUpDate = body.nextFollowUpDate;
+      if (body.notes !== undefined) updateFields.notes = body.notes;
+
+      const updated = await Lead.findOneAndUpdate(
+        { id: leadId },
+        { $set: updateFields },
+        { new: true }
+      ).lean();
+
+      if (!updated) return res.status(404).json({ error: 'Lead not found' });
+
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'UPDATE_LEAD',
+        entityType: 'LEAD',
+        entityId: String(leadId),
+        details: `Updated lead ${updated.leadNumber} (${updated.status})`,
+      });
+
+      res.json(cleanDoc(updated));
+    } catch (error: any) {
+      console.error('Update lead error:', error);
+      res.status(500).json({ error: 'Failed to update lead' });
     }
-
-    const [updated] = await db
-      .update(leads)
-      .set({
-        ...(body.customerName && { customerName: body.customerName }),
-        ...(body.companyName !== undefined && { companyName: body.companyName }),
-        ...(body.contactPerson !== undefined && { contactPerson: body.contactPerson }),
-        ...(body.mobileNumber && { mobileNumber: body.mobileNumber }),
-        ...(body.email !== undefined && { email: body.email }),
-        ...(body.projectName && { projectName: body.projectName }),
-        ...(body.projectLocation && { projectLocation: body.projectLocation }),
-        ...(body.leadSource && { leadSource: body.leadSource }),
-        ...(body.buildingType && { buildingType: body.buildingType }),
-        ...(body.numberOfFloors !== undefined && { numberOfFloors: parseInt(body.numberOfFloors, 10) }),
-        ...(body.requiredLiftQty !== undefined && { requiredLiftQty: parseInt(body.requiredLiftQty, 10) }),
-        ...(body.estimatedBudget !== undefined && { estimatedBudget: body.estimatedBudget ? parseFloat(body.estimatedBudget) : null }),
-        ...(body.assignedUserId !== undefined && { assignedUserId: body.assignedUserId ? parseInt(body.assignedUserId, 10) : null }),
-        ...(body.status && { status: body.status }),
-        ...(body.nextFollowUpDate !== undefined && { nextFollowUpDate: body.nextFollowUpDate }),
-        ...(body.notes !== undefined && { notes: body.notes }),
-        updatedAt: new Date(),
-      })
-      .where(eq(leads.id, leadId))
-      .returning();
-
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'UPDATE_LEAD',
-      entityType: 'LEAD',
-      entityId: String(leadId),
-      details: `Updated lead ${updated.leadNumber} (${updated.status})`,
-    });
-
-    res.json(updated);
-  } catch (error: any) {
-    console.error('Update lead error:', error);
-    res.status(500).json({ error: 'Failed to update lead' });
   }
-});
+);
 
-// Delete lead
-apiRouter.delete('/leads/:id', requireAuth, requirePermission('leads.delete'), async (req: AuthRequest, res: Response) => {
-  try {
-    const leadId = parseInt(req.params.id, 10);
-    await db.delete(leads).where(eq(leads.id, leadId));
+// Delete lead (with manual cascade delete matching SQL ON DELETE CASCADE)
+apiRouter.delete(
+  '/leads/:id',
+  requireAuth,
+  requirePermission('leads.delete'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const leadId = parseNumericId(req.params.id);
+      if (!leadId) return res.status(400).json({ error: 'Invalid lead ID' });
 
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'DELETE_LEAD',
-      entityType: 'LEAD',
-      entityId: String(leadId),
-      details: `Deleted lead ID ${leadId}`,
-    });
+      const relatedQuotes = await Quotation.find({ leadId }).select({ id: 1, _id: 0 }).lean();
+      const quoteIds = relatedQuotes.map((q) => q.id);
 
-    res.json({ success: true, message: 'Lead deleted' });
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to delete lead' });
+      await Promise.all([
+        Lead.deleteOne({ id: leadId }),
+        SiteVisit.deleteMany({ leadId }),
+        Enquiry.deleteMany({ leadId }),
+        Quotation.deleteMany({ leadId }),
+        ...(quoteIds.length > 0
+          ? [QuotationRevision.deleteMany({ quotationId: { $in: quoteIds } })]
+          : []),
+        FollowUp.deleteMany({ leadId }),
+        CallLog.deleteMany({ leadId }),
+      ]);
+
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'DELETE_LEAD',
+        entityType: 'LEAD',
+        entityId: String(leadId),
+        details: `Deleted lead ID ${leadId}`,
+      });
+
+      res.json({ success: true, message: 'Lead deleted' });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete lead' });
+    }
   }
-});
+);
 
 // Convert Lead to Enquiry directly
-apiRouter.post('/leads/:id/convert-to-enquiry', requireAuth, requirePermission('enquiries.create'), async (req: AuthRequest, res: Response) => {
-  try {
-    const leadId = parseInt(req.params.id, 10);
-    const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
-    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+apiRouter.post(
+  '/leads/:id/convert-to-enquiry',
+  requireAuth,
+  requirePermission('enquiries.create'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const leadId = parseNumericId(req.params.id);
+      if (!leadId) return res.status(400).json({ error: 'Invalid lead ID' });
 
-    const enquiryNumber = await generateCode('ENQ', 'enquiries', 'enquiry_number');
-    const today = new Date().toISOString().split('T')[0];
+      const lead = await Lead.findOne({ id: leadId }).lean();
+      if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
-    const [newEnquiry] = await db
-      .insert(enquiries)
-      .values({
+      const enquiryNumber = await generateCode('ENQ', 'enquiries');
+      const newEnqId = await getNextSequence('enquiries');
+      const today = new Date().toISOString().split('T')[0];
+
+      const newEnquiryDoc = await Enquiry.create({
+        id: newEnqId,
         enquiryNumber,
         leadId: lead.id,
         projectName: lead.projectName,
@@ -1809,117 +1928,132 @@ apiRouter.post('/leads/:id/convert-to-enquiry', requireAuth, requirePermission('
         enquiryDate: today,
         status: 'Draft',
         technicalReviewStatus: 'Pending Review',
-        createdById: req.user?.id,
-      })
-      .returning();
+        createdById: req.user?.id ?? null,
+      });
 
-    await db
-      .update(leads)
-      .set({ status: 'Enquiry Received', updatedAt: new Date() })
-      .where(eq(leads.id, lead.id));
+      await Lead.updateOne(
+        { id: lead.id },
+        { $set: { status: 'Enquiry Received', updatedAt: new Date() } }
+      );
 
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'CONVERT_LEAD_ENQUIRY',
-      entityType: 'ENQUIRY',
-      entityId: String(newEnquiry.id),
-      details: `Converted lead ${lead.leadNumber} into enquiry ${newEnquiry.enquiryNumber}`,
-    });
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'CONVERT_LEAD_ENQUIRY',
+        entityType: 'ENQUIRY',
+        entityId: String(newEnquiryDoc.id),
+        details: `Converted lead ${lead.leadNumber} into enquiry ${newEnquiryDoc.enquiryNumber}`,
+      });
 
-    res.status(201).json(newEnquiry);
-  } catch (error: any) {
-    console.error('Convert lead error:', error);
-    res.status(500).json({ error: error.message || 'Failed to convert lead to enquiry' });
+      res.status(201).json(cleanDoc(newEnquiryDoc));
+    } catch (error: any) {
+      console.error('Convert lead error:', error);
+      res.status(500).json({ error: error.message || 'Failed to convert lead to enquiry' });
+    }
   }
-});
+);
 
 // ----------------------------------------------------
 // CALL LOGS (FOR TELECALLING EXECUTIVES)
 // ----------------------------------------------------
 
-apiRouter.get('/calls', requireAuth, requirePermission('calls.view'), async (req: AuthRequest, res: Response) => {
-  try {
-    const userRole = req.user?.role;
-    const userId = req.user?.id || 0;
+apiRouter.get(
+  '/calls',
+  requireAuth,
+  requirePermission('calls.view'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const userRole = req.user?.role;
+      const userId = req.user?.id || 0;
 
-    let query = db
-      .select({
-        log: callLogs,
-        caller: {
-          id: users.id,
-          name: users.name,
-        },
-      })
-      .from(callLogs)
-      .leftJoin(users, eq(callLogs.callerId, users.id));
+      const filter = userRole === 'telecaller' ? { callerId: userId } : {};
+      const docs = await CallLog.find(filter).sort({ createdAt: -1 }).lean();
+      const userMap = await getUserSummaryMap(docs.map((c) => c.callerId));
 
-    if (userRole === 'telecaller') {
-      query = query.where(eq(callLogs.callerId, userId)) as any;
+      res.json(
+        docs.map((c) => {
+          const u = c.callerId ? userMap.get(c.callerId) : undefined;
+          return {
+            ...cleanDoc(c),
+            caller: u ? { id: u.id, name: u.name } : null,
+          };
+        })
+      );
+    } catch {
+      res.status(500).json({ error: 'Failed to fetch call logs' });
     }
-
-    query = query.orderBy(desc(callLogs.createdAt)) as any;
-    const results = await query;
-    res.json(results.map((r) => ({ ...r.log, caller: r.caller })));
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to fetch call logs' });
   }
-});
+);
 
-apiRouter.post('/calls', requireAuth, requirePermission('calls.create'), async (req: AuthRequest, res: Response) => {
-  try {
-    const { leadId, customerName, mobileNumber, callOutcome, callDuration, discussionNotes, nextCallbackDate } = req.body;
+apiRouter.post(
+  '/calls',
+  requireAuth,
+  requirePermission('calls.create'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const {
+        leadId,
+        customerName,
+        mobileNumber,
+        callOutcome,
+        callDuration,
+        discussionNotes,
+        nextCallbackDate,
+      } = req.body;
 
-    if (!leadId || !customerName || !mobileNumber || !callOutcome) {
-      return res.status(400).json({ error: 'Lead ID, customer name, mobile, and call outcome are required' });
-    }
+      const parsedLeadId = parseOptionalInt(leadId);
+      if (!parsedLeadId || !customerName || !mobileNumber || !callOutcome) {
+        return res
+          .status(400)
+          .json({ error: 'Lead ID, customer name, mobile, and call outcome are required' });
+      }
 
-    const [created] = await db
-      .insert(callLogs)
-      .values({
-        leadId: parseInt(leadId, 10),
-        callerId: req.user?.id,
+      const id = await getNextSequence('call_logs');
+      const created = await CallLog.create({
+        id,
+        leadId: parsedLeadId,
+        callerId: req.user?.id ?? null,
         customerName,
         mobileNumber,
         callOutcome,
         callDuration: callDuration || '2 mins',
-        discussionNotes,
-        nextCallbackDate,
-      })
-      .returning();
-
-    // If callback scheduled, add follow-up task
-    if (nextCallbackDate) {
-      const flwCode = await generateCode('FLW', 'follow_ups', 'follow_up_number');
-      await db.insert(followUps).values({
-        followUpNumber: flwCode,
-        leadId: parseInt(leadId, 10),
-        customerName,
-        projectName: 'Telecalling Callback',
-        assignedUserId: req.user?.id,
-        dueDate: nextCallbackDate,
-        dueTime: '11:00 AM',
-        followUpNotes: `Telecalling callback: ${callOutcome} - ${discussionNotes || ''}`,
-        nextAction: 'Customer requested follow-up call',
-        status: 'Pending',
-        createdById: req.user?.id,
+        discussionNotes: discussionNotes || null,
+        nextCallbackDate: nextCallbackDate || null,
       });
-    }
 
-    // Update lead status based on outcome
-    if (callOutcome === 'Connected - Interested') {
-      await db
-        .update(leads)
-        .set({ status: 'Contacted', updatedAt: new Date() })
-        .where(eq(leads.id, parseInt(leadId, 10)));
-    }
+      if (nextCallbackDate) {
+        const flwCode = await generateCode('FLW', 'follow_ups');
+        const flwId = await getNextSequence('follow_ups');
+        await FollowUp.create({
+          id: flwId,
+          followUpNumber: flwCode,
+          leadId: parsedLeadId,
+          customerName,
+          projectName: 'Telecalling Callback',
+          assignedUserId: req.user?.id ?? null,
+          dueDate: nextCallbackDate,
+          dueTime: '11:00 AM',
+          followUpNotes: `Telecalling callback: ${callOutcome} - ${discussionNotes || ''}`,
+          nextAction: 'Customer requested follow-up call',
+          status: 'Pending',
+          createdById: req.user?.id ?? null,
+        });
+      }
 
-    res.status(201).json(created);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to log call' });
+      if (callOutcome === 'Connected - Interested') {
+        await Lead.updateOne(
+          { id: parsedLeadId },
+          { $set: { status: 'Contacted', updatedAt: new Date() } }
+        );
+      }
+
+      res.status(201).json(cleanDoc(created));
+    } catch {
+      res.status(500).json({ error: 'Failed to log call' });
+    }
   }
-});
+);
 
 // ----------------------------------------------------
 // SITE VISITS MODULE
@@ -1931,146 +2065,157 @@ apiRouter.get('/site-visits', requireAuth, async (req: AuthRequest, res: Respons
     const userRole = req.user?.role;
     const userId = req.user?.id || 0;
 
-    const conditions = [];
-
-    // Role Scoping
+    const filter: Record<string, any> = {};
     if (userRole === 'executive') {
-      conditions.push(eq(siteVisits.assignedUserId, userId));
+      filter.assignedUserId = userId;
     } else if (userRole === 'manager') {
       const subordinateIds = await getSubordinateUserIds(userId);
-      conditions.push(inArray(siteVisits.assignedUserId, subordinateIds));
+      filter.assignedUserId = { $in: subordinateIds };
     }
-
-    if (status && status !== 'all') {
-      conditions.push(eq(siteVisits.status, String(status)));
-    }
-    if (date) {
-      conditions.push(eq(siteVisits.visitDate, String(date)));
-    }
+    if (status && status !== 'all') filter.status = String(status);
+    if (date) filter.visitDate = String(date);
     if (assignedTo && assignedTo !== 'all') {
-      conditions.push(eq(siteVisits.assignedUserId, parseInt(String(assignedTo), 10)));
+      const parsedAssigned = parseNumericId(String(assignedTo));
+      if (parsedAssigned) filter.assignedUserId = parsedAssigned;
     }
 
-    let query = db
-      .select({
-        visit: siteVisits,
-        assignedUser: {
-          id: users.id,
-          name: users.name,
-          email: users.email,
-        },
+    const docs = await SiteVisit.find(filter).sort({ visitDate: -1, visitTime: -1 }).lean();
+    const userMap = await getUserSummaryMap(docs.map((v) => v.assignedUserId));
+
+    res.json(
+      docs.map((v) => {
+        const u = v.assignedUserId ? userMap.get(v.assignedUserId) : undefined;
+        return {
+          ...cleanDoc(v),
+          assignedUser: u ? { id: u.id, name: u.name, email: u.email } : null,
+        };
       })
-      .from(siteVisits)
-      .leftJoin(users, eq(siteVisits.assignedUserId, users.id));
-
-    if (conditions.length > 0) {
-      query = query.where(and(...conditions)) as any;
-    }
-
-    query = query.orderBy(desc(siteVisits.visitDate), desc(siteVisits.visitTime)) as any;
-    const list = await query;
-    res.json(list.map((item) => ({ ...item.visit, assignedUser: item.assignedUser })));
-  } catch (error: any) {
+    );
+  } catch {
     res.status(500).json({ error: 'Failed to fetch site visits' });
   }
 });
 
-apiRouter.post('/site-visits', requireAuth, requirePermission('visits.create'), async (req: AuthRequest, res: Response) => {
-  try {
-    const body = req.body;
-    if (!body.leadId || !body.visitDate) {
-      return res.status(400).json({ error: 'Related lead and visit date are required' });
-    }
+apiRouter.post(
+  '/site-visits',
+  requireAuth,
+  requirePermission('visits.create'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const body = req.body;
+      const parsedLeadId = parseOptionalInt(body.leadId);
+      if (!parsedLeadId || !body.visitDate) {
+        return res.status(400).json({ error: 'Related lead and visit date are required' });
+      }
 
-    const visitNumber = await generateCode('VIS', 'site_visits', 'visit_number');
+      const visitNumber = await generateCode('VIS', 'site_visits');
+      const id = await getNextSequence('site_visits');
 
-    const [visit] = await db
-      .insert(siteVisits)
-      .values({
+      const visit = await SiteVisit.create({
+        id,
         visitNumber,
-        leadId: parseInt(body.leadId, 10),
+        leadId: parsedLeadId,
         projectName: body.projectName || 'Site Project',
         siteAddress: body.siteAddress || 'Site Address',
         contactPerson: body.contactPerson || null,
         contactPhone: body.contactPhone || null,
         visitDate: body.visitDate,
         visitTime: body.visitTime || '10:00 AM',
-        assignedUserId: body.assignedUserId ? parseInt(body.assignedUserId, 10) : req.user?.id,
+        assignedUserId: parseOptionalInt(body.assignedUserId) ?? req.user?.id ?? null,
         visitPurpose: body.visitPurpose || 'Shaft Measurement & Hoistway Inspection',
         buildingConstructionStatus: body.buildingConstructionStatus || 'RCC Structure Ready',
-        numberOfFloors: body.numberOfFloors ? parseInt(body.numberOfFloors, 10) : 4,
+        numberOfFloors: parseOptionalInt(body.numberOfFloors) ?? 4,
         liftRequirements: body.liftRequirements || null,
         discussionNotes: body.discussionNotes || null,
         visitOutcome: body.visitOutcome || null,
         nextAction: body.nextAction || null,
         nextFollowUpDate: body.nextFollowUpDate || null,
         status: body.status || 'Planned',
-        createdById: req.user?.id,
-      })
-      .returning();
+        createdById: req.user?.id ?? null,
+      });
 
-    await db
-      .update(leads)
-      .set({
-        status: body.status === 'Completed' ? 'Site Visit Completed' : 'Meeting Scheduled',
-        updatedAt: new Date(),
-      })
-      .where(eq(leads.id, parseInt(body.leadId, 10)));
+      await Lead.updateOne(
+        { id: parsedLeadId },
+        {
+          $set: {
+            status: body.status === 'Completed' ? 'Site Visit Completed' : 'Meeting Scheduled',
+            updatedAt: new Date(),
+          },
+        }
+      );
 
-    res.status(201).json(visit);
-  } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to schedule site visit' });
-  }
-});
-
-apiRouter.patch('/site-visits/:id', requireAuth, requirePermission('visits.update'), async (req: AuthRequest, res: Response) => {
-  try {
-    const visitId = parseInt(req.params.id, 10);
-    const body = req.body;
-
-    const [updated] = await db
-      .update(siteVisits)
-      .set({
-        ...(body.visitDate && { visitDate: body.visitDate }),
-        ...(body.visitTime && { visitTime: body.visitTime }),
-        ...(body.siteAddress && { siteAddress: body.siteAddress }),
-        ...(body.contactPerson !== undefined && { contactPerson: body.contactPerson }),
-        ...(body.contactPhone !== undefined && { contactPhone: body.contactPhone }),
-        ...(body.visitPurpose && { visitPurpose: body.visitPurpose }),
-        ...(body.buildingConstructionStatus && { buildingConstructionStatus: body.buildingConstructionStatus }),
-        ...(body.liftRequirements !== undefined && { liftRequirements: body.liftRequirements }),
-        ...(body.discussionNotes !== undefined && { discussionNotes: body.discussionNotes }),
-        ...(body.visitOutcome !== undefined && { visitOutcome: body.visitOutcome }),
-        ...(body.nextAction !== undefined && { nextAction: body.nextAction }),
-        ...(body.nextFollowUpDate !== undefined && { nextFollowUpDate: body.nextFollowUpDate }),
-        ...(body.status && { status: body.status }),
-        updatedAt: new Date(),
-      })
-      .where(eq(siteVisits.id, visitId))
-      .returning();
-
-    if (body.status === 'Completed' && updated.leadId) {
-      await db
-        .update(leads)
-        .set({ status: 'Site Visit Completed', updatedAt: new Date() })
-        .where(eq(leads.id, updated.leadId));
+      res.status(201).json(cleanDoc(visit));
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to schedule site visit' });
     }
-
-    res.json(updated);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to update site visit' });
   }
-});
+);
 
-apiRouter.delete('/site-visits/:id', requireAuth, requirePermission('visits.delete'), async (req: AuthRequest, res: Response) => {
-  try {
-    const visitId = parseInt(req.params.id, 10);
-    await db.delete(siteVisits).where(eq(siteVisits.id, visitId));
-    res.json({ success: true, message: 'Visit removed' });
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to delete site visit' });
+apiRouter.patch(
+  '/site-visits/:id',
+  requireAuth,
+  requirePermission('visits.update'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const visitId = parseNumericId(req.params.id);
+      if (!visitId) return res.status(400).json({ error: 'Invalid site visit ID' });
+      const body = req.body;
+
+      const updateFields: Record<string, any> = { updatedAt: new Date() };
+      if (body.visitDate) updateFields.visitDate = body.visitDate;
+      if (body.visitTime) updateFields.visitTime = body.visitTime;
+      if (body.siteAddress) updateFields.siteAddress = body.siteAddress;
+      if (body.contactPerson !== undefined) updateFields.contactPerson = body.contactPerson;
+      if (body.contactPhone !== undefined) updateFields.contactPhone = body.contactPhone;
+      if (body.visitPurpose) updateFields.visitPurpose = body.visitPurpose;
+      if (body.buildingConstructionStatus)
+        updateFields.buildingConstructionStatus = body.buildingConstructionStatus;
+      if (body.liftRequirements !== undefined)
+        updateFields.liftRequirements = body.liftRequirements;
+      if (body.discussionNotes !== undefined) updateFields.discussionNotes = body.discussionNotes;
+      if (body.visitOutcome !== undefined) updateFields.visitOutcome = body.visitOutcome;
+      if (body.nextAction !== undefined) updateFields.nextAction = body.nextAction;
+      if (body.nextFollowUpDate !== undefined)
+        updateFields.nextFollowUpDate = body.nextFollowUpDate;
+      if (body.status) updateFields.status = body.status;
+
+      const updated = await SiteVisit.findOneAndUpdate(
+        { id: visitId },
+        { $set: updateFields },
+        { new: true }
+      ).lean();
+
+      if (!updated) return res.status(404).json({ error: 'Site visit not found' });
+
+      if (body.status === 'Completed' && updated.leadId) {
+        await Lead.updateOne(
+          { id: updated.leadId },
+          { $set: { status: 'Site Visit Completed', updatedAt: new Date() } }
+        );
+      }
+
+      res.json(cleanDoc(updated));
+    } catch {
+      res.status(500).json({ error: 'Failed to update site visit' });
+    }
   }
-});
+);
+
+apiRouter.delete(
+  '/site-visits/:id',
+  requireAuth,
+  requirePermission('visits.delete'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const visitId = parseNumericId(req.params.id);
+      if (!visitId) return res.status(400).json({ error: 'Invalid site visit ID' });
+      await SiteVisit.deleteOne({ id: visitId });
+      res.json({ success: true, message: 'Visit removed' });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete site visit' });
+    }
+  }
+);
 
 // ----------------------------------------------------
 // ELEVATOR ENQUIRY MANAGEMENT (ROLE SCOPED & REVIEW)
@@ -2082,74 +2227,62 @@ apiRouter.get('/enquiries', requireAuth, async (req: AuthRequest, res: Response)
     const userRole = req.user?.role;
     const userId = req.user?.id || 0;
 
-    // Telecallers are forbidden from viewing full technical enquiries
     if (userRole === 'telecaller') {
-      return res.status(403).json({ error: 'Access Denied: Telecallers do not have access to engineering enquiries' });
+      return res.status(403).json({
+        error: 'Access Denied: Telecallers do not have access to engineering enquiries',
+      });
     }
 
-    const conditions = [];
-
-    // Role Scoping
+    const andConditions: Record<string, any>[] = [];
     if (userRole === 'executive') {
-      conditions.push(eq(enquiries.createdById, userId));
+      andConditions.push({ createdById: userId });
     } else if (userRole === 'engineer') {
-      // Engineer sees assigned enquiries or those in technical review
-      conditions.push(
-        or(
-          eq(enquiries.assignedEngineerId, userId),
-          eq(enquiries.technicalReviewStatus, 'Pending Review'),
-          eq(enquiries.technicalReviewStatus, 'Needs Clarification')
-        )
-      );
+      andConditions.push({
+        $or: [
+          { assignedEngineerId: userId },
+          { technicalReviewStatus: 'Pending Review' },
+          { technicalReviewStatus: 'Needs Clarification' },
+        ],
+      });
     }
 
     if (search) {
-      const q = `%${String(search).trim()}%`;
-      conditions.push(
-        or(
-          like(enquiries.enquiryNumber, q),
-          like(enquiries.projectName, q),
-          like(enquiries.customerName, q)
-        )
-      );
+      const regex = new RegExp(escapeRegex(String(search).trim()), 'i');
+      andConditions.push({
+        $or: [{ enquiryNumber: regex }, { projectName: regex }, { customerName: regex }],
+      });
     }
+    if (status && status !== 'all') andConditions.push({ status: String(status) });
+    if (liftType && liftType !== 'all') andConditions.push({ liftType: String(liftType) });
 
-    if (status && status !== 'all') {
-      conditions.push(eq(enquiries.status, String(status)));
-    }
-
-    if (liftType && liftType !== 'all') {
-      conditions.push(eq(enquiries.liftType, String(liftType)));
-    }
-
-    let query = db.select().from(enquiries);
-    if (conditions.length > 0) {
-      query = query.where(and(...conditions)) as any;
-    }
-
-    query = query.orderBy(desc(enquiries.createdAt)) as any;
-    const list = await query;
-    res.json(list);
-  } catch (error: any) {
+    const filter = andConditions.length > 0 ? { $and: andConditions } : {};
+    const list = await Enquiry.find(filter).sort({ createdAt: -1 }).lean();
+    res.json(list.map((e) => cleanDoc(e)));
+  } catch {
     res.status(500).json({ error: 'Failed to retrieve enquiries' });
   }
 });
 
-apiRouter.post('/enquiries', requireAuth, requirePermission('enquiries.create'), async (req: AuthRequest, res: Response) => {
-  try {
-    const body = req.body;
-    if (!body.leadId || !body.projectName) {
-      return res.status(400).json({ error: 'Lead ID and Project Name are required' });
-    }
+apiRouter.post(
+  '/enquiries',
+  requireAuth,
+  requirePermission('enquiries.create'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const body = req.body;
+      const parsedLeadId = parseOptionalInt(body.leadId);
+      if (!parsedLeadId || !body.projectName) {
+        return res.status(400).json({ error: 'Lead ID and Project Name are required' });
+      }
 
-    const enquiryNumber = await generateCode('ENQ', 'enquiries', 'enquiry_number');
-    const today = new Date().toISOString().split('T')[0];
+      const enquiryNumber = await generateCode('ENQ', 'enquiries');
+      const id = await getNextSequence('enquiries');
+      const today = new Date().toISOString().split('T')[0];
 
-    const [enq] = await db
-      .insert(enquiries)
-      .values({
+      const enq = await Enquiry.create({
+        id,
         enquiryNumber,
-        leadId: parseInt(body.leadId, 10),
+        leadId: parsedLeadId,
         projectName: body.projectName,
         customerName: body.customerName || 'Customer',
         mobileNumber: body.mobileNumber || null,
@@ -2157,12 +2290,12 @@ apiRouter.post('/enquiries', requireAuth, requirePermission('enquiries.create'),
         buildingType: body.buildingType || 'Commercial',
         buildingConfiguration: body.buildingConfiguration || 'G + 4 Floors',
         liftType: body.liftType || 'Passenger',
-        liftQuantity: body.liftQuantity ? parseInt(body.liftQuantity, 10) : 1,
+        liftQuantity: parseOptionalInt(body.liftQuantity) ?? 1,
         ratedCapacity: body.ratedCapacity || '8 Persons / 544 kg',
         ratedSpeed: body.ratedSpeed || '1.0 m/s',
-        numberOfFloors: body.numberOfFloors ? parseInt(body.numberOfFloors, 10) : 5,
-        numberOfStops: body.numberOfStops ? parseInt(body.numberOfStops, 10) : 5,
-        numberOfOpenings: body.numberOfOpenings ? parseInt(body.numberOfOpenings, 10) : 5,
+        numberOfFloors: parseOptionalInt(body.numberOfFloors) ?? 5,
+        numberOfStops: parseOptionalInt(body.numberOfStops) ?? 5,
+        numberOfOpenings: parseOptionalInt(body.numberOfOpenings) ?? 5,
         machineRoom: body.machineRoom || 'Machine Room-Less (MRL)',
         doorType: body.doorType || 'Auto Center Opening',
         doorOpeningDimensions: body.doorOpeningDimensions || '800 mm (W) x 2000 mm (H)',
@@ -2174,42 +2307,88 @@ apiRouter.post('/enquiries', requireAuth, requirePermission('enquiries.create'),
         interiorFinish: body.interiorFinish || 'Hairline Stainless Steel (SS 304)',
         specialRequirements: body.specialRequirements || null,
         technicalNotes: body.technicalNotes || null,
-        expectedBudget: body.expectedBudget ? parseFloat(body.expectedBudget) : null,
+        expectedBudget: parseOptionalFloat(body.expectedBudget),
         installationRequirements: body.installationRequirements || null,
         civilWorkResponsibility: body.civilWorkResponsibility || 'Client',
         electricalWorkResponsibility: body.electricalWorkResponsibility || 'Client',
         expectedDeliveryTimeline: body.expectedDeliveryTimeline || '6-8 Weeks',
-        paymentTerms: body.paymentTerms || '30% Advance, 60% Material Delivery, 10% Handover',
+        paymentTerms:
+          body.paymentTerms || '30% Advance, 60% Material Delivery, 10% Handover',
         enquiryDate: body.enquiryDate || today,
         expectedQuotationDate: body.expectedQuotationDate || null,
-        assignedEngineerId: body.assignedEngineerId ? parseInt(body.assignedEngineerId, 10) : null,
+        assignedEngineerId: parseOptionalInt(body.assignedEngineerId),
         technicalReviewStatus: body.technicalReviewStatus || 'Pending Review',
         status: body.status || 'Draft',
-        createdById: req.user?.id,
-      })
-      .returning();
+        createdById: req.user?.id ?? null,
+      });
 
-    await db
-      .update(leads)
-      .set({ status: 'Enquiry Received', updatedAt: new Date() })
-      .where(eq(leads.id, parseInt(body.leadId, 10)));
+      await Lead.updateOne(
+        { id: parsedLeadId },
+        { $set: { status: 'Enquiry Received', updatedAt: new Date() } }
+      );
 
-    res.status(201).json(enq);
-  } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to save enquiry' });
+      res.status(201).json(cleanDoc(enq));
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to save enquiry' });
+    }
   }
-});
+);
 
-// Update enquiry (Engineer updates technical fields, Commercial updates commercial fields)
+const ENQUIRY_ALLOWED_FIELDS = [
+  'projectName',
+  'customerName',
+  'mobileNumber',
+  'email',
+  'buildingType',
+  'buildingConfiguration',
+  'liftType',
+  'liftQuantity',
+  'ratedCapacity',
+  'ratedSpeed',
+  'numberOfFloors',
+  'numberOfStops',
+  'numberOfOpenings',
+  'machineRoom',
+  'doorType',
+  'doorOpeningDimensions',
+  'cabinDimensions',
+  'shaftDimensions',
+  'pitDepth',
+  'overheadClearance',
+  'powerSupply',
+  'interiorFinish',
+  'specialRequirements',
+  'technicalNotes',
+  'expectedBudget',
+  'installationRequirements',
+  'civilWorkResponsibility',
+  'electricalWorkResponsibility',
+  'expectedDeliveryTimeline',
+  'paymentTerms',
+  'enquiryDate',
+  'expectedQuotationDate',
+  'assignedEngineerId',
+  'technicalReviewStatus',
+  'technicalReviewNotes',
+  'status',
+] as const;
+
+// Update enquiry with explicit field allowlist
 apiRouter.patch('/enquiries/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const enqId = parseInt(req.params.id, 10);
-    const body = req.body;
+    const enqId = parseNumericId(req.params.id);
+    if (!enqId) return res.status(400).json({ error: 'Invalid enquiry ID' });
+    const body = req.body || {};
     const userRole = req.user?.role;
 
-    // Commercial executives cannot edit technical dimensions directly without engineer role
     if (userRole === 'commercial') {
-      const forbiddenFields = ['shaftDimensions', 'pitDepth', 'overheadClearance', 'ratedCapacity', 'ratedSpeed'];
+      const forbiddenFields = [
+        'shaftDimensions',
+        'pitDepth',
+        'overheadClearance',
+        'ratedCapacity',
+        'ratedSpeed',
+      ];
       for (const field of forbiddenFields) {
         if (body[field] !== undefined) {
           return res.status(403).json({
@@ -2219,14 +2398,30 @@ apiRouter.patch('/enquiries/:id', requireAuth, async (req: AuthRequest, res: Res
       }
     }
 
-    const [updated] = await db
-      .update(enquiries)
-      .set({
-        ...body,
-        updatedAt: new Date(),
-      })
-      .where(eq(enquiries.id, enqId))
-      .returning();
+    const updateFields: Record<string, any> = { updatedAt: new Date() };
+    for (const key of ENQUIRY_ALLOWED_FIELDS) {
+      if (body[key] !== undefined) {
+        if (
+          ['liftQuantity', 'numberOfFloors', 'numberOfStops', 'numberOfOpenings', 'assignedEngineerId'].includes(
+            key
+          )
+        ) {
+          updateFields[key] = parseOptionalInt(body[key]);
+        } else if (key === 'expectedBudget') {
+          updateFields[key] = parseOptionalFloat(body[key]);
+        } else {
+          updateFields[key] = body[key];
+        }
+      }
+    }
+
+    const updated = await Enquiry.findOneAndUpdate(
+      { id: enqId },
+      { $set: updateFields },
+      { new: true }
+    ).lean();
+
+    if (!updated) return res.status(404).json({ error: 'Enquiry not found' });
 
     await logAuditEvent({
       userId: req.user?.id,
@@ -2238,55 +2433,74 @@ apiRouter.patch('/enquiries/:id', requireAuth, async (req: AuthRequest, res: Res
       details: `Updated enquiry ${updated.enquiryNumber} (Review Status: ${updated.technicalReviewStatus})`,
     });
 
-    res.json(updated);
-  } catch (error: any) {
+    res.json(cleanDoc(updated));
+  } catch {
     res.status(500).json({ error: 'Failed to update enquiry' });
   }
 });
 
 // Engineer Technical Review Sign-off
-apiRouter.post('/enquiries/:id/review', requireAuth, requirePermission('enquiries.review'), async (req: AuthRequest, res: Response) => {
-  try {
-    const enqId = parseInt(req.params.id, 10);
-    const { reviewStatus, reviewNotes } = req.body;
+apiRouter.post(
+  '/enquiries/:id/review',
+  requireAuth,
+  requirePermission('enquiries.review'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const enqId = parseNumericId(req.params.id);
+      if (!enqId) return res.status(400).json({ error: 'Invalid enquiry ID' });
+      const { reviewStatus, reviewNotes } = req.body;
 
-    const [updated] = await db
-      .update(enquiries)
-      .set({
-        technicalReviewStatus: reviewStatus,
-        technicalReviewNotes: reviewNotes,
-        assignedEngineerId: req.user?.id,
-        status: reviewStatus === 'Approved' ? 'Pending Quotation' : 'Technical Review',
-        updatedAt: new Date(),
-      })
-      .where(eq(enquiries.id, enqId))
-      .returning();
+      const updated = await Enquiry.findOneAndUpdate(
+        { id: enqId },
+        {
+          $set: {
+            technicalReviewStatus: reviewStatus,
+            technicalReviewNotes: reviewNotes,
+            assignedEngineerId: req.user?.id ?? null,
+            status: reviewStatus === 'Approved' ? 'Pending Quotation' : 'Technical Review',
+            updatedAt: new Date(),
+          },
+        },
+        { new: true }
+      ).lean();
 
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'TECHNICAL_REVIEW',
-      entityType: 'ENQUIRY',
-      entityId: String(enqId),
-      details: `Engineer signed off technical review for ${updated.enquiryNumber}: ${reviewStatus}`,
-    });
+      if (!updated) return res.status(404).json({ error: 'Enquiry not found' });
 
-    res.json(updated);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to record technical review' });
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'TECHNICAL_REVIEW',
+        entityType: 'ENQUIRY',
+        entityId: String(enqId),
+        details: `Engineer signed off technical review for ${updated.enquiryNumber}: ${reviewStatus}`,
+      });
+
+      res.json(cleanDoc(updated));
+    } catch {
+      res.status(500).json({ error: 'Failed to record technical review' });
+    }
   }
-});
+);
 
-apiRouter.delete('/enquiries/:id', requireAuth, requireRole(['admin']), async (req: AuthRequest, res: Response) => {
-  try {
-    const enqId = parseInt(req.params.id, 10);
-    await db.delete(enquiries).where(eq(enquiries.id, enqId));
-    res.json({ success: true });
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to delete enquiry' });
+apiRouter.delete(
+  '/enquiries/:id',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const enqId = parseNumericId(req.params.id);
+      if (!enqId) return res.status(400).json({ error: 'Invalid enquiry ID' });
+      await Promise.all([
+        Enquiry.deleteOne({ id: enqId }),
+        Quotation.updateMany({ enquiryId: enqId }, { $set: { enquiryId: null } }),
+      ]);
+      res.json({ success: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete enquiry' });
+    }
   }
-});
+);
 
 // ----------------------------------------------------
 // QUOTATIONS MODULE (WITH APPROVAL WORKFLOW & STRICT ACCESS)
@@ -2298,263 +2512,315 @@ apiRouter.get('/quotations', requireAuth, async (req: AuthRequest, res: Response
     const userRole = req.user?.role;
     const userId = req.user?.id || 0;
 
-    // Telecaller and Engineer cannot access confidential commercial quotations (Requirement 2 & Acceptance Test 4)
     if (userRole === 'telecaller') {
-      return res.status(403).json({ error: 'Access Denied: Telecallers do not have commercial quotation clearance' });
+      return res.status(403).json({
+        error: 'Access Denied: Telecallers do not have commercial quotation clearance',
+      });
     }
 
-    const conditions = [];
-
-    // Role Scoping
+    const andConditions: Record<string, any>[] = [];
     if (userRole === 'executive') {
-      conditions.push(eq(quotations.assignedUserId, userId));
+      andConditions.push({ assignedUserId: userId });
     } else if (userRole === 'manager') {
       const subordinateIds = await getSubordinateUserIds(userId);
-      conditions.push(inArray(quotations.assignedUserId, subordinateIds));
+      andConditions.push({ assignedUserId: { $in: subordinateIds } });
     } else if (userRole === 'customer') {
-      conditions.push(like(quotations.customerName, `%${req.user?.name}%`));
+      andConditions.push({
+        customerName: new RegExp(escapeRegex(req.user?.name || ''), 'i'),
+      });
     }
 
-    if (status && status !== 'all') {
-      conditions.push(eq(quotations.status, String(status)));
-    }
+    if (status && status !== 'all') andConditions.push({ status: String(status) });
     if (assignedTo && assignedTo !== 'all') {
-      conditions.push(eq(quotations.assignedUserId, parseInt(String(assignedTo), 10)));
+      const parsedAssigned = parseNumericId(String(assignedTo));
+      if (parsedAssigned) andConditions.push({ assignedUserId: parsedAssigned });
     }
     if (search) {
-      const q = `%${String(search).trim()}%`;
-      conditions.push(
-        or(
-          like(quotations.quotationNumber, q),
-          like(quotations.customerName, q),
-          like(quotations.projectName, q)
-        )
-      );
+      const regex = new RegExp(escapeRegex(String(search).trim()), 'i');
+      andConditions.push({
+        $or: [{ quotationNumber: regex }, { customerName: regex }, { projectName: regex }],
+      });
     }
+
     if (startDate && /^\d{4}-\d{2}-\d{2}$/.test(String(startDate))) {
-      conditions.push(
-        sql`COALESCE(NULLIF(${quotations.quotationDate}, '')::date, DATE(${quotations.createdAt})) >= ${String(startDate)}::date`
-      );
+      const bounds = getUtcDayBounds(String(startDate));
+      andConditions.push({
+        $or: [
+          { quotationDate: { $gte: String(startDate) } },
+          ...(bounds
+            ? [{ quotationDate: { $in: [null, ''] }, createdAt: { $gte: bounds.start } }]
+            : []),
+        ],
+      });
     }
     if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(String(endDate))) {
-      conditions.push(
-        sql`COALESCE(NULLIF(${quotations.quotationDate}, '')::date, DATE(${quotations.createdAt})) <= ${String(endDate)}::date`
-      );
+      const bounds = getUtcDayBounds(String(endDate));
+      andConditions.push({
+        $or: [
+          { quotationDate: { $lte: String(endDate), $ne: '' } },
+          ...(bounds
+            ? [{ quotationDate: { $in: [null, ''] }, createdAt: { $lte: bounds.end } }]
+            : []),
+        ],
+      });
     }
 
-    let query = db
-      .select({
-        quotation: quotations,
-        assignedUser: {
-          id: users.id,
-          name: users.name,
-          email: users.email,
-        },
+    const filter = andConditions.length > 0 ? { $and: andConditions } : {};
+    const docs = await Quotation.find(filter).sort({ createdAt: -1 }).lean();
+    const userMap = await getUserSummaryMap(docs.map((q) => q.assignedUserId));
+
+    res.json(
+      docs.map((q) => {
+        const u = q.assignedUserId ? userMap.get(q.assignedUserId) : undefined;
+        return {
+          ...cleanDoc(q),
+          assignedUser: u ? { id: u.id, name: u.name, email: u.email } : null,
+        };
       })
-      .from(quotations)
-      .leftJoin(users, eq(quotations.assignedUserId, users.id));
-
-    if (conditions.length > 0) {
-      query = query.where(and(...conditions)) as any;
-    }
-
-    query = query.orderBy(desc(quotations.createdAt)) as any;
-    const results = await query;
-    res.json(results.map((r) => ({ ...r.quotation, assignedUser: r.assignedUser })));
-  } catch (error: any) {
+    );
+  } catch {
     res.status(500).json({ error: 'Failed to fetch quotations' });
   }
 });
 
-apiRouter.post('/quotations', requireAuth, requirePermission('quotations.create'), async (req: AuthRequest, res: Response) => {
-  try {
-    const body = req.body;
-    if (!body.customerName || !body.quotationAmount) {
-      return res.status(400).json({ error: 'Customer name and quotation amount are required' });
-    }
+apiRouter.post(
+  '/quotations',
+  requireAuth,
+  requirePermission('quotations.create'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const body = req.body;
+      const amount = parseOptionalFloat(body.quotationAmount);
+      if (!body.customerName || amount === null) {
+        return res.status(400).json({ error: 'Customer name and quotation amount are required' });
+      }
 
-    const quotationNumber = await generateCode('QT', 'quotations', 'quotation_number');
-    const today = new Date().toISOString().split('T')[0];
+      const quotationNumber = await generateCode('QT', 'quotations');
+      const id = await getNextSequence('quotations');
+      const today = new Date().toISOString().split('T')[0];
+      const parsedEnquiryId = parseOptionalInt(body.enquiryId);
 
-    const [quote] = await db
-      .insert(quotations)
-      .values({
+      const quoteDoc = await Quotation.create({
+        id,
         quotationNumber,
-        enquiryId: body.enquiryId ? parseInt(body.enquiryId, 10) : null,
-        leadId: body.leadId ? parseInt(body.leadId, 10) : null,
+        enquiryId: parsedEnquiryId,
+        leadId: parseOptionalInt(body.leadId),
         customerName: body.customerName,
         projectName: body.projectName || 'Project',
-        numberOfLifts: body.numberOfLifts ? parseInt(body.numberOfLifts, 10) : 1,
-        quotationAmount: parseFloat(body.quotationAmount),
+        numberOfLifts: parseOptionalInt(body.numberOfLifts) ?? 1,
+        quotationAmount: amount,
         currency: body.currency || 'INR',
         quotationDate: body.quotationDate || today,
         submissionDate: body.submissionDate || today,
         validUntil: body.validUntil || null,
         revisionNumber: 1,
-        assignedUserId: body.assignedUserId ? parseInt(body.assignedUserId, 10) : req.user?.id,
+        assignedUserId: parseOptionalInt(body.assignedUserId) ?? req.user?.id ?? null,
         assignedCommercialId: req.user?.role === 'commercial' ? req.user.id : null,
         status: body.status || 'Draft',
         notes: body.notes || null,
         customerFeedback: body.customerFeedback || null,
-        createdById: req.user?.id,
-      })
-      .returning();
+        createdById: req.user?.id ?? null,
+      });
 
-    await db.insert(quotationRevisions).values({
-      quotationId: quote.id,
-      revisionNumber: 1,
-      amount: quote.quotationAmount,
-      changeNotes: 'Initial commercial offer generated',
-      createdBy: req.user?.name || 'Commercial Team',
-    });
+      const revId = await getNextSequence('quotation_revisions');
+      await QuotationRevision.create({
+        id: revId,
+        quotationId: quoteDoc.id,
+        revisionNumber: 1,
+        amount: quoteDoc.quotationAmount,
+        changeNotes: 'Initial commercial offer generated',
+        createdBy: req.user?.name || 'Commercial Team',
+      });
 
-    if (body.enquiryId) {
-      await db
-        .update(enquiries)
-        .set({ status: 'Quotation Created', updatedAt: new Date() })
-        .where(eq(enquiries.id, parseInt(body.enquiryId, 10)));
+      if (parsedEnquiryId) {
+        await Enquiry.updateOne(
+          { id: parsedEnquiryId },
+          { $set: { status: 'Quotation Created', updatedAt: new Date() } }
+        );
+      }
+
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'CREATE_QUOTATION',
+        entityType: 'QUOTATION',
+        entityId: String(quoteDoc.id),
+        details: `Generated quotation ${quoteDoc.quotationNumber} of ${quoteDoc.quotationAmount} INR`,
+      });
+
+      res.status(201).json(cleanDoc(quoteDoc));
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to create quotation' });
     }
-
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'CREATE_QUOTATION',
-      entityType: 'QUOTATION',
-      entityId: String(quote.id),
-      details: `Generated quotation ${quote.quotationNumber} of ${quote.quotationAmount} INR`,
-    });
-
-    res.status(201).json(quote);
-  } catch (error: any) {
-    res.status(500).json({ error: error.message || 'Failed to create quotation' });
   }
-});
+);
 
-// Quotation Approval by Manager or Admin (Acceptance Test 3 & 4)
-apiRouter.post('/quotations/:id/approve', requireAuth, requirePermission('quotations.approve'), async (req: AuthRequest, res: Response) => {
-  try {
-    const qId = parseInt(req.params.id, 10);
-    const { approvalNotes } = req.body;
+// Quotation Approval by Manager or Admin
+apiRouter.post(
+  '/quotations/:id/approve',
+  requireAuth,
+  requirePermission('quotations.approve'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const qId = parseNumericId(req.params.id);
+      if (!qId) return res.status(400).json({ error: 'Invalid quotation ID' });
+      const { approvalNotes } = req.body;
 
-    const [updated] = await db
-      .update(quotations)
-      .set({
-        status: 'Approved',
-        approvedById: req.user?.id,
-        approvedAt: new Date(),
-        approvalNotes: approvalNotes || 'Approved by Sales Manager',
-        updatedAt: new Date(),
-      })
-      .where(eq(quotations.id, qId))
-      .returning();
+      const updated = await Quotation.findOneAndUpdate(
+        { id: qId },
+        {
+          $set: {
+            status: 'Approved',
+            approvedById: req.user?.id ?? null,
+            approvedAt: new Date(),
+            approvalNotes: approvalNotes || 'Approved by Sales Manager',
+            updatedAt: new Date(),
+          },
+        },
+        { new: true }
+      ).lean();
 
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'APPROVE_QUOTATION',
-      entityType: 'QUOTATION',
-      entityId: String(qId),
-      details: `Quotation ${updated.quotationNumber} approved by ${req.user?.name} (${req.user?.role})`,
-    });
+      if (!updated) return res.status(404).json({ error: 'Quotation not found' });
 
-    res.json(updated);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to approve quotation' });
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'APPROVE_QUOTATION',
+        entityType: 'QUOTATION',
+        entityId: String(qId),
+        details: `Quotation ${updated.quotationNumber} approved by ${req.user?.name} (${req.user?.role})`,
+      });
+
+      res.json(cleanDoc(updated));
+    } catch {
+      res.status(500).json({ error: 'Failed to approve quotation' });
+    }
   }
-});
+);
 
 // Update quotation
 apiRouter.patch('/quotations/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const qId = parseInt(req.params.id, 10);
+    const qId = parseNumericId(req.params.id);
+    if (!qId) return res.status(400).json({ error: 'Invalid quotation ID' });
     const body = req.body;
 
-    // Reject non-manager/admin from directly setting status to 'Approved'
     if (body.status === 'Approved' && !req.user?.permissions.includes('quotations.approve')) {
       return res.status(403).json({
         error: 'Forbidden: You do not possess the quotation approval permission.',
       });
     }
 
-    const [updated] = await db
-      .update(quotations)
-      .set({
-        ...(body.status && { status: body.status }),
-        ...(body.customerFeedback !== undefined && { customerFeedback: body.customerFeedback }),
-        ...(body.lostReason !== undefined && { lostReason: body.lostReason }),
-        ...(body.validUntil !== undefined && { validUntil: body.validUntil }),
-        ...(body.notes !== undefined && { notes: body.notes }),
-        ...(body.assignedUserId !== undefined && { assignedUserId: body.assignedUserId ? parseInt(body.assignedUserId, 10) : null }),
-        updatedAt: new Date(),
-      })
-      .where(eq(quotations.id, qId))
-      .returning();
+    const updateFields: Record<string, any> = { updatedAt: new Date() };
+    if (body.status) updateFields.status = body.status;
+    if (body.customerFeedback !== undefined) updateFields.customerFeedback = body.customerFeedback;
+    if (body.lostReason !== undefined) updateFields.lostReason = body.lostReason;
+    if (body.validUntil !== undefined) updateFields.validUntil = body.validUntil;
+    if (body.notes !== undefined) updateFields.notes = body.notes;
+    if (body.assignedUserId !== undefined)
+      updateFields.assignedUserId = parseOptionalInt(body.assignedUserId);
 
-    // Sync to lead
+    const updated = await Quotation.findOneAndUpdate(
+      { id: qId },
+      { $set: updateFields },
+      { new: true }
+    ).lean();
+
+    if (!updated) return res.status(404).json({ error: 'Quotation not found' });
+
     if (updated.leadId) {
       if (body.status === 'Order Won') {
-        await db.update(leads).set({ status: 'Order Won', updatedAt: new Date() }).where(eq(leads.id, updated.leadId));
+        await Lead.updateOne(
+          { id: updated.leadId },
+          { $set: { status: 'Order Won', updatedAt: new Date() } }
+        );
       } else if (body.status === 'Order Lost') {
-        await db.update(leads).set({ status: 'Order Lost', updatedAt: new Date() }).where(eq(leads.id, updated.leadId));
+        await Lead.updateOne(
+          { id: updated.leadId },
+          { $set: { status: 'Order Lost', updatedAt: new Date() } }
+        );
       } else if (body.status === 'Negotiation') {
-        await db.update(leads).set({ status: 'Negotiation', updatedAt: new Date() }).where(eq(leads.id, updated.leadId));
+        await Lead.updateOne(
+          { id: updated.leadId },
+          { $set: { status: 'Negotiation', updatedAt: new Date() } }
+        );
       }
     }
 
-    res.json(updated);
-  } catch (error: any) {
+    res.json(cleanDoc(updated));
+  } catch {
     res.status(500).json({ error: 'Failed to update quotation' });
   }
 });
 
 // Add revision
-apiRouter.post('/quotations/:id/revisions', requireAuth, requirePermission('quotations.revise'), async (req: AuthRequest, res: Response) => {
-  try {
-    const qId = parseInt(req.params.id, 10);
-    const { amount, changeNotes } = req.body;
+apiRouter.post(
+  '/quotations/:id/revisions',
+  requireAuth,
+  requirePermission('quotations.revise'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const qId = parseNumericId(req.params.id);
+      if (!qId) return res.status(400).json({ error: 'Invalid quotation ID' });
+      const { amount, changeNotes } = req.body;
 
-    const [quote] = await db.select().from(quotations).where(eq(quotations.id, qId));
-    if (!quote) return res.status(404).json({ error: 'Quotation not found' });
+      const quote = await Quotation.findOne({ id: qId }).lean();
+      if (!quote) return res.status(404).json({ error: 'Quotation not found' });
 
-    const newRevNumber = (quote.revisionNumber || 1) + 1;
-    const newAmount = amount ? parseFloat(amount) : quote.quotationAmount;
+      const newRevNumber = (quote.revisionNumber || 1) + 1;
+      const newAmount = parseOptionalFloat(amount) ?? quote.quotationAmount;
+      const revId = await getNextSequence('quotation_revisions');
 
-    await db.insert(quotationRevisions).values({
-      quotationId: qId,
-      revisionNumber: newRevNumber,
-      amount: newAmount,
-      changeNotes: changeNotes || `Revision R${newRevNumber} update`,
-      createdBy: req.user?.name || 'Staff',
-    });
-
-    const [updated] = await db
-      .update(quotations)
-      .set({
-        quotationAmount: newAmount,
+      await QuotationRevision.create({
+        id: revId,
+        quotationId: qId,
         revisionNumber: newRevNumber,
-        status: 'Submitted',
-        updatedAt: new Date(),
-      })
-      .where(eq(quotations.id, qId))
-      .returning();
+        amount: newAmount,
+        changeNotes: changeNotes || `Revision R${newRevNumber} update`,
+        createdBy: req.user?.name || 'Staff',
+      });
 
-    res.status(201).json(updated);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to add quotation revision' });
-  }
-});
+      const updated = await Quotation.findOneAndUpdate(
+        { id: qId },
+        {
+          $set: {
+            quotationAmount: newAmount,
+            revisionNumber: newRevNumber,
+            status: 'Submitted',
+            updatedAt: new Date(),
+          },
+        },
+        { new: true }
+      ).lean();
 
-apiRouter.delete('/quotations/:id', requireAuth, requirePermission('quotations.delete'), async (req: AuthRequest, res: Response) => {
-  try {
-    const qId = parseInt(req.params.id, 10);
-    await db.delete(quotations).where(eq(quotations.id, qId));
-    res.json({ success: true });
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to delete quotation' });
+      res.status(201).json(cleanDoc(updated));
+    } catch {
+      res.status(500).json({ error: 'Failed to add quotation revision' });
+    }
   }
-});
+);
+
+apiRouter.delete(
+  '/quotations/:id',
+  requireAuth,
+  requirePermission('quotations.delete'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const qId = parseNumericId(req.params.id);
+      if (!qId) return res.status(400).json({ error: 'Invalid quotation ID' });
+      await Promise.all([
+        Quotation.deleteOne({ id: qId }),
+        QuotationRevision.deleteMany({ quotationId: qId }),
+        FollowUp.updateMany({ quotationId: qId }, { $set: { quotationId: null } }),
+      ]);
+      res.json({ success: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete quotation' });
+    }
+  }
+);
 
 // ----------------------------------------------------
 // FOLLOW-UPS MODULE
@@ -2566,45 +2832,36 @@ apiRouter.get('/follow-ups', requireAuth, async (req: AuthRequest, res: Response
     const userRole = req.user?.role;
     const userId = req.user?.id || 0;
 
-    let query = db
-      .select({
-        followUp: followUps,
-        assignedUser: {
-          id: users.id,
-          name: users.name,
-        },
-      })
-      .from(followUps)
-      .leftJoin(users, eq(followUps.assignedUserId, users.id));
-
+    const filter: Record<string, any> = {};
     if (userRole === 'executive') {
-      query = query.where(eq(followUps.assignedUserId, userId)) as any;
+      filter.assignedUserId = userId;
     } else if (userRole === 'manager') {
       const subordinateIds = await getSubordinateUserIds(userId);
-      query = query.where(inArray(followUps.assignedUserId, subordinateIds)) as any;
+      filter.assignedUserId = { $in: subordinateIds };
     }
 
-    query = query.orderBy(asc(followUps.dueDate)) as any;
-    const all = await query;
+    const docs = await FollowUp.find(filter).sort({ dueDate: 1 }).lean();
+    const userMap = await getUserSummaryMap(docs.map((f) => f.assignedUserId));
 
-    const enriched = all.map((item) => {
+    const enriched = docs.map((f) => {
       let bucket = 'Upcoming';
-      if (item.followUp.status === 'Completed') {
+      if (f.status === 'Completed') {
         bucket = 'Completed';
-      } else if (item.followUp.dueDate < today) {
+      } else if (f.dueDate < today) {
         bucket = 'Overdue';
-      } else if (item.followUp.dueDate === today) {
+      } else if (f.dueDate === today) {
         bucket = 'Today';
       }
+      const u = f.assignedUserId ? userMap.get(f.assignedUserId) : undefined;
       return {
-        ...item.followUp,
-        assignedUser: item.assignedUser,
+        ...cleanDoc(f),
+        assignedUser: u ? { id: u.id, name: u.name } : null,
         bucket,
       };
     });
 
     res.json(enriched);
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ error: 'Failed to fetch follow-ups' });
   }
 });
@@ -2613,59 +2870,66 @@ apiRouter.post('/follow-ups', requireAuth, async (req: AuthRequest, res: Respons
   try {
     const body = req.body;
     if (!body.customerName || !body.dueDate || !body.followUpNotes) {
-      return res.status(400).json({ error: 'Customer name, due date, and notes are required' });
+      return res
+        .status(400)
+        .json({ error: 'Customer name, due date, and notes are required' });
     }
 
-    const followUpNumber = await generateCode('FLW', 'follow_ups', 'follow_up_number');
+    const followUpNumber = await generateCode('FLW', 'follow_ups');
+    const id = await getNextSequence('follow_ups');
 
-    const [flw] = await db
-      .insert(followUps)
-      .values({
-        followUpNumber,
-        leadId: body.leadId ? parseInt(body.leadId, 10) : null,
-        quotationId: body.quotationId ? parseInt(body.quotationId, 10) : null,
-        customerName: body.customerName,
-        projectName: body.projectName || 'Project',
-        assignedUserId: body.assignedUserId ? parseInt(body.assignedUserId, 10) : req.user?.id,
-        dueDate: body.dueDate,
-        dueTime: body.dueTime || '11:00 AM',
-        followUpNotes: body.followUpNotes,
-        nextAction: body.nextAction || null,
-        status: 'Pending',
-        createdById: req.user?.id,
-      })
-      .returning();
+    const flw = await FollowUp.create({
+      id,
+      followUpNumber,
+      leadId: parseOptionalInt(body.leadId),
+      quotationId: parseOptionalInt(body.quotationId),
+      customerName: body.customerName,
+      projectName: body.projectName || 'Project',
+      assignedUserId: parseOptionalInt(body.assignedUserId) ?? req.user?.id ?? null,
+      dueDate: body.dueDate,
+      dueTime: body.dueTime || '11:00 AM',
+      followUpNotes: body.followUpNotes,
+      nextAction: body.nextAction || null,
+      status: 'Pending',
+      createdById: req.user?.id ?? null,
+    });
 
-    res.status(201).json(flw);
-  } catch (error: any) {
+    res.status(201).json(cleanDoc(flw));
+  } catch {
     res.status(500).json({ error: 'Failed to schedule follow-up' });
   }
 });
 
 apiRouter.patch('/follow-ups/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const fId = parseInt(req.params.id, 10);
+    const fId = parseNumericId(req.params.id);
+    if (!fId) return res.status(400).json({ error: 'Invalid follow-up ID' });
     const body = req.body;
 
-    const [updated] = await db
-      .update(followUps)
-      .set({
-        ...(body.status && { status: body.status }),
-        ...(body.completedNotes !== undefined && { completedNotes: body.completedNotes }),
-        ...(body.completedAt !== undefined && { completedAt: body.completedAt ? new Date(body.completedAt) : new Date() }),
-        ...(body.dueDate && { dueDate: body.dueDate }),
-        ...(body.dueTime && { dueTime: body.dueTime }),
-        ...(body.followUpNotes && { followUpNotes: body.followUpNotes }),
-        ...(body.nextAction !== undefined && { nextAction: body.nextAction }),
-        updatedAt: new Date(),
-      })
-      .where(eq(followUps.id, fId))
-      .returning();
+    const updateFields: Record<string, any> = { updatedAt: new Date() };
+    if (body.status) updateFields.status = body.status;
+    if (body.completedNotes !== undefined) updateFields.completedNotes = body.completedNotes;
+    if (body.completedAt !== undefined) {
+      updateFields.completedAt = body.completedAt ? new Date(body.completedAt) : new Date();
+    }
+    if (body.dueDate) updateFields.dueDate = body.dueDate;
+    if (body.dueTime) updateFields.dueTime = body.dueTime;
+    if (body.followUpNotes) updateFields.followUpNotes = body.followUpNotes;
+    if (body.nextAction !== undefined) updateFields.nextAction = body.nextAction;
 
-    // Schedule next
+    const updated = await FollowUp.findOneAndUpdate(
+      { id: fId },
+      { $set: updateFields },
+      { new: true }
+    ).lean();
+
+    if (!updated) return res.status(404).json({ error: 'Follow-up not found' });
+
     if (body.scheduleNext && body.nextDueDate) {
-      const followUpNumber = await generateCode('FLW', 'follow_ups', 'follow_up_number');
-      await db.insert(followUps).values({
+      const followUpNumber = await generateCode('FLW', 'follow_ups');
+      const nextId = await getNextSequence('follow_ups');
+      await FollowUp.create({
+        id: nextId,
         followUpNumber,
         leadId: updated.leadId,
         quotationId: updated.quotationId,
@@ -2677,22 +2941,23 @@ apiRouter.patch('/follow-ups/:id', requireAuth, async (req: AuthRequest, res: Re
         followUpNotes: body.nextNotes || `Follow-up to ${updated.followUpNumber}`,
         nextAction: body.nextNextAction || null,
         status: 'Pending',
-        createdById: req.user?.id,
+        createdById: req.user?.id ?? null,
       });
     }
 
-    res.json(updated);
-  } catch (error: any) {
+    res.json(cleanDoc(updated));
+  } catch {
     res.status(500).json({ error: 'Failed to update follow-up' });
   }
 });
 
 apiRouter.delete('/follow-ups/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const fId = parseInt(req.params.id, 10);
-    await db.delete(followUps).where(eq(followUps.id, fId));
+    const fId = parseNumericId(req.params.id);
+    if (!fId) return res.status(400).json({ error: 'Invalid follow-up ID' });
+    await FollowUp.deleteOne({ id: fId });
     res.json({ success: true });
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ error: 'Failed to delete follow-up' });
   }
 });
@@ -2701,14 +2966,19 @@ apiRouter.delete('/follow-ups/:id', requireAuth, async (req: AuthRequest, res: R
 // AUDIT LOGS
 // ----------------------------------------------------
 
-apiRouter.get('/audit-logs', requireAuth, requirePermission('audit.view'), async (req: AuthRequest, res: Response) => {
-  try {
-    const logs = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(100);
-    res.json(logs);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to retrieve audit logs' });
+apiRouter.get(
+  '/audit-logs',
+  requireAuth,
+  requirePermission('audit.view'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const logs = await AuditLog.find({}).sort({ createdAt: -1 }).limit(100).lean();
+      res.json(logs.map((l) => cleanDoc(l)));
+    } catch {
+      res.status(500).json({ error: 'Failed to retrieve audit logs' });
+    }
   }
-});
+);
 
 // ----------------------------------------------------
 // REPORTS MODULE & CSV EXPORT
@@ -2717,58 +2987,97 @@ apiRouter.get('/audit-logs', requireAuth, requirePermission('audit.view'), async
 apiRouter.get('/reports', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userRole = req.user?.role;
-    // Telecaller and Customer cannot view company-wide financial reports
     if (userRole === 'telecaller' || userRole === 'customer') {
-      return res.status(403).json({ error: 'Access Denied: You do not have report viewing privileges' });
+      return res
+        .status(403)
+        .json({ error: 'Access Denied: You do not have report viewing privileges' });
     }
 
-    const bySource = await db
-      .select({ source: leads.leadSource, count: sql<number>`count(*)::int` })
-      .from(leads)
-      .groupBy(leads.leadSource);
+    const [
+      bySource,
+      byStatus,
+      enquiriesByStatus,
+      quotationsByStatus,
+      allUsers,
+      leadCountsByUser,
+      quoteStatsByUser,
+      totalLeads,
+      ordersWon,
+    ] = await Promise.all([
+      Lead.aggregate([
+        { $group: { _id: '$leadSource', count: { $sum: 1 } } },
+        { $project: { _id: 0, source: '$_id', count: 1 } },
+      ]),
+      Lead.aggregate([
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $project: { _id: 0, status: '$_id', count: 1 } },
+      ]),
+      Enquiry.aggregate([
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $project: { _id: 0, status: '$_id', count: 1 } },
+      ]),
+      Quotation.aggregate([
+        {
+          $group: {
+            _id: '$status',
+            count: { $sum: 1 },
+            totalValue: { $sum: { $ifNull: ['$quotationAmount', 0] } },
+          },
+        },
+        { $project: { _id: 0, status: '$_id', count: 1, totalValue: 1 } },
+      ]),
+      User.find({}).select({ id: 1, name: 1, role: 1, _id: 0 }).sort({ id: 1 }).lean(),
+      Lead.aggregate([
+        { $match: { assignedUserId: { $ne: null } } },
+        { $group: { _id: '$assignedUserId', leadCount: { $sum: 1 } } },
+      ]),
+      Quotation.aggregate([
+        { $match: { assignedUserId: { $ne: null } } },
+        {
+          $group: {
+            _id: '$assignedUserId',
+            orderWonCount: { $sum: { $cond: [{ $eq: ['$status', 'Order Won'] }, 1, 0] } },
+            wonValue: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'Order Won'] },
+                  { $ifNull: ['$quotationAmount', 0] },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
+      Lead.countDocuments({}),
+      Lead.countDocuments({ status: 'Order Won' }),
+    ]);
 
-    const byStatus = await db
-      .select({ status: leads.status, count: sql<number>`count(*)::int` })
-      .from(leads)
-      .groupBy(leads.status);
+    const leadCountMap = new Map<number, number>();
+    for (const r of leadCountsByUser) {
+      leadCountMap.set(r._id, r.leadCount);
+    }
 
-    const enquiriesByStatus = await db
-      .select({ status: enquiries.status, count: sql<number>`count(*)::int` })
-      .from(enquiries)
-      .groupBy(enquiries.status);
+    const quoteStatMap = new Map<number, { orderWonCount: number; wonValue: number }>();
+    for (const r of quoteStatsByUser) {
+      quoteStatMap.set(r._id, {
+        orderWonCount: r.orderWonCount || 0,
+        wonValue: r.wonValue || 0,
+      });
+    }
 
-    const quotationsByStatus = await db
-      .select({
-        status: quotations.status,
-        count: sql<number>`count(*)::int`,
-        totalValue: sql<number>`coalesce(sum(quotation_amount), 0)::float`,
-      })
-      .from(quotations)
-      .groupBy(quotations.status);
+    const execPerformance = allUsers.map((u) => {
+      const qs = quoteStatMap.get(u.id);
+      return {
+        userId: u.id,
+        userName: u.name,
+        role: u.role,
+        leadCount: leadCountMap.get(u.id) || 0,
+        orderWonCount: qs?.orderWonCount || 0,
+        wonValue: qs?.wonValue || 0,
+      };
+    });
 
-    const execPerformance = await db
-      .select({
-        userId: users.id,
-        userName: users.name,
-        role: users.role,
-        leadCount: sql<number>`count(distinct ${leads.id})::int`,
-        orderWonCount: sql<number>`count(distinct case when ${quotations.status} = 'Order Won' then ${quotations.id} end)::int`,
-        wonValue: sql<number>`coalesce(sum(case when ${quotations.status} = 'Order Won' then ${quotations.quotationAmount} else 0 end), 0)::float`,
-      })
-      .from(users)
-      .leftJoin(leads, eq(users.id, leads.assignedUserId))
-      .leftJoin(quotations, eq(users.id, quotations.assignedUserId))
-      .groupBy(users.id, users.name, users.role);
-
-    const [totals] = await db
-      .select({
-        totalLeads: sql<number>`count(distinct ${leads.id})::int`,
-        ordersWon: sql<number>`count(distinct case when ${leads.status} = 'Order Won' then ${leads.id} end)::int`,
-      })
-      .from(leads);
-
-    const totalLeads = totals?.totalLeads || 0;
-    const ordersWon = totals?.ordersWon || 0;
     const conversionRate = totalLeads > 0 ? ((ordersWon / totalLeads) * 100).toFixed(1) : '0';
 
     res.json({
@@ -2781,90 +3090,126 @@ apiRouter.get('/reports', requireAuth, async (req: AuthRequest, res: Response) =
       totalLeads,
       ordersWon,
     });
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ error: 'Failed to generate reports' });
   }
 });
 
 // CSV Export
-apiRouter.get('/reports/export', requireAuth, requirePermission('reports.export'), async (req: AuthRequest, res: Response) => {
-  try {
-    const { type } = req.query;
+apiRouter.get(
+  '/reports/export',
+  requireAuth,
+  requirePermission('reports.export'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { type } = req.query;
 
-    if (type === 'quotations') {
-      const allQuotes = await db.select().from(quotations).orderBy(desc(quotations.createdAt));
-      const headers = ['Quotation ID', 'Customer Name', 'Project Name', 'Lifts', 'Amount (INR)', 'Status', 'Date', 'Valid Until'];
-      const rows = allQuotes.map((q) => [
-        csvCell(q.quotationNumber),
-        csvCell(q.customerName),
-        csvCell(q.projectName),
-        q.numberOfLifts,
-        q.quotationAmount,
-        csvCell(q.status),
-        csvCell(q.quotationDate),
-        csvCell(q.validUntil || ''),
+      if (type === 'quotations') {
+        const allQuotes = await Quotation.find({}).sort({ createdAt: -1 }).lean();
+        const headers = [
+          'Quotation ID',
+          'Customer Name',
+          'Project Name',
+          'Lifts',
+          'Amount (INR)',
+          'Status',
+          'Date',
+          'Valid Until',
+        ];
+        const rows = allQuotes.map((q) => [
+          csvCell(q.quotationNumber),
+          csvCell(q.customerName),
+          csvCell(q.projectName),
+          q.numberOfLifts,
+          q.quotationAmount,
+          csvCell(q.status),
+          csvCell(q.quotationDate),
+          csvCell(q.validUntil || ''),
+        ]);
+        const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="quotations_report.csv"');
+        return res.send(csv);
+      }
+
+      if (type === 'enquiries') {
+        const allEnqs = await Enquiry.find({}).sort({ createdAt: -1 }).lean();
+        const headers = [
+          'Enquiry ID',
+          'Customer',
+          'Project',
+          'Lift Type',
+          'Quantity',
+          'Floors',
+          'Rated Capacity',
+          'Speed',
+          'Review Status',
+          'Status',
+        ];
+        const rows = allEnqs.map((e) => [
+          csvCell(e.enquiryNumber),
+          csvCell(e.customerName),
+          csvCell(e.projectName),
+          csvCell(e.liftType),
+          e.liftQuantity,
+          e.numberOfFloors || 0,
+          csvCell(e.ratedCapacity || ''),
+          csvCell(e.ratedSpeed || ''),
+          csvCell(e.technicalReviewStatus),
+          csvCell(e.status),
+        ]);
+        const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="enquiries_report.csv"');
+        return res.send(csv);
+      }
+
+      const allLeads = await Lead.find({}).sort({ createdAt: -1 }).lean();
+      const headers = [
+        'Lead ID',
+        'Customer Name',
+        'Company',
+        'Mobile',
+        'Project',
+        'Location',
+        'Building Type',
+        'Floors',
+        'Lift Qty',
+        'Status',
+        'Source',
+      ];
+      const rows = allLeads.map((l) => [
+        csvCell(l.leadNumber),
+        csvCell(l.customerName),
+        csvCell(l.companyName || ''),
+        csvCell(l.mobileNumber),
+        csvCell(l.projectName),
+        csvCell(l.projectLocation),
+        csvCell(l.buildingType),
+        l.numberOfFloors || 0,
+        l.requiredLiftQty,
+        csvCell(l.status),
+        csvCell(l.leadSource),
       ]);
       const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="quotations_report.csv"');
-      return res.send(csv);
+      res.setHeader('Content-Disposition', 'attachment; filename="leads_report.csv"');
+      res.send(csv);
+    } catch {
+      res.status(500).json({ error: 'Failed to export CSV' });
     }
-
-    if (type === 'enquiries') {
-      const allEnqs = await db.select().from(enquiries).orderBy(desc(enquiries.createdAt));
-      const headers = ['Enquiry ID', 'Customer', 'Project', 'Lift Type', 'Quantity', 'Floors', 'Rated Capacity', 'Speed', 'Review Status', 'Status'];
-      const rows = allEnqs.map((e) => [
-        csvCell(e.enquiryNumber),
-        csvCell(e.customerName),
-        csvCell(e.projectName),
-        csvCell(e.liftType),
-        e.liftQuantity,
-        e.numberOfFloors || 0,
-        csvCell(e.ratedCapacity || ''),
-        csvCell(e.ratedSpeed || ''),
-        csvCell(e.technicalReviewStatus),
-        csvCell(e.status),
-      ]);
-      const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="enquiries_report.csv"');
-      return res.send(csv);
-    }
-
-    // Default: Leads
-    const allLeads = await db.select().from(leads).orderBy(desc(leads.createdAt));
-    const headers = ['Lead ID', 'Customer Name', 'Company', 'Mobile', 'Project', 'Location', 'Building Type', 'Floors', 'Lift Qty', 'Status', 'Source'];
-    const rows = allLeads.map((l) => [
-      csvCell(l.leadNumber),
-      csvCell(l.customerName),
-      csvCell(l.companyName || ''),
-      csvCell(l.mobileNumber),
-      csvCell(l.projectName),
-      csvCell(l.projectLocation),
-      csvCell(l.buildingType),
-      l.numberOfFloors || 0,
-      l.requiredLiftQty,
-      csvCell(l.status),
-      csvCell(l.leadSource),
-    ]);
-    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="leads_report.csv"');
-    res.send(csv);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to export CSV' });
   }
-});
+);
 
 // ----------------------------------------------------
 // SETTINGS
 // ----------------------------------------------------
 
-apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/settings', requireAuth, async (_req: AuthRequest, res: Response) => {
   try {
-    const list = await db.select().from(companySettings).limit(1);
-    if (list.length > 0) {
-      res.json(list[0]);
+    const doc = await CompanySettings.findOne({}).lean();
+    if (doc) {
+      res.json(cleanDoc(doc));
     } else {
       res.json({
         companyName: 'Apex Elevators & Escalators Ltd.',
@@ -2877,284 +3222,345 @@ apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res: Response) 
         customerPortalEnabled: false,
       });
     }
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ error: 'Failed to load company settings' });
   }
 });
 
-apiRouter.patch('/settings', requireAuth, requirePermission('settings.manage'), async (req: AuthRequest, res: Response) => {
-  try {
-    const body = req.body;
-    const existing = await db.select().from(companySettings).limit(1);
+const SETTINGS_ALLOWED_FIELDS = [
+  'companyName',
+  'tagline',
+  'address',
+  'contactEmail',
+  'contactPhone',
+  'taxId',
+  'currency',
+  'customerPortalEnabled',
+] as const;
 
-    let updated;
-    if (existing.length > 0) {
-      const [res] = await db
-        .update(companySettings)
-        .set({
-          ...body,
-          updatedAt: new Date(),
-        })
-        .where(eq(companySettings.id, existing[0].id))
-        .returning();
-      updated = res;
-    } else {
-      const [res] = await db.insert(companySettings).values(body).returning();
-      updated = res;
+apiRouter.patch(
+  '/settings',
+  requireAuth,
+  requirePermission('settings.manage'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const body = req.body || {};
+      const existing = await CompanySettings.findOne({}).lean();
+
+      const updateFields: Record<string, any> = { updatedAt: new Date() };
+      for (const key of SETTINGS_ALLOWED_FIELDS) {
+        if (body[key] !== undefined) {
+          updateFields[key] = key === 'customerPortalEnabled' ? Boolean(body[key]) : body[key];
+        }
+      }
+
+      let updated;
+      if (existing) {
+        updated = await CompanySettings.findOneAndUpdate(
+          { id: existing.id },
+          { $set: updateFields },
+          { new: true }
+        ).lean();
+      } else {
+        const id = await getNextSequence('company_settings');
+        const created = await CompanySettings.create({ id, ...updateFields });
+        updated = created.toObject();
+      }
+
+      await logAuditEvent({
+        userId: req.user?.id,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        action: 'UPDATE_SETTINGS',
+        entityType: 'SETTINGS',
+        details: 'Updated company settings & portal flags',
+      });
+
+      res.json(cleanDoc(updated));
+    } catch {
+      res.status(500).json({ error: 'Failed to update company settings' });
     }
-
-    await logAuditEvent({
-      userId: req.user?.id,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      action: 'UPDATE_SETTINGS',
-      entityType: 'SETTINGS',
-      details: `Updated company settings & portal flags`,
-    });
-
-    res.json(updated);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to update company settings' });
   }
-});
+);
 
 // ----------------------------------------------------
 // USER ACTIVITY & SESSION MONITORING ENDPOINTS
 // ----------------------------------------------------
 
-// Admin Monitoring Summary Cards
-apiRouter.get('/monitoring/summary', requireAuth, requirePermission('activity.view'), async (req: AuthRequest, res: Response) => {
-  try {
-    await expireStaleSessions();
-    const today = new Date().toISOString().split('T')[0];
+apiRouter.get(
+  '/monitoring/summary',
+  requireAuth,
+  requirePermission('activity.view'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      await expireStaleSessions();
+      const today = new Date().toISOString().split('T')[0];
+      const bounds = getUtcDayBounds(today)!;
+      const todayRange = { $gte: bounds.start, $lte: bounds.end };
 
-    const [regUsers] = await db.select({ count: sql<number>`count(*)::int` }).from(users);
-    const [actSessions] = await db.select({ count: sql<number>`count(*)::int` }).from(userSessions).where(eq(userSessions.sessionStatus, 'Active'));
-    const [usersToday] = await db.select({ count: sql<number>`count(distinct ${userSessions.userId})::int` }).from(userSessions).where(sql`DATE(${userSessions.loginAt}) = ${today}::date`);
-    const [loginsToday] = await db.select({ count: sql<number>`count(*)::int` }).from(userSessions).where(sql`DATE(${userSessions.loginAt}) = ${today}::date`);
-    const [avgDuration] = await db.select({ avgSec: sql<number>`coalesce(avg(${userSessions.sessionDurationSeconds}), 0)::float` }).from(userSessions);
-    const [totalActiveSec] = await db.select({ sumSec: sql<number>`coalesce(sum(${userSessions.activeDurationSeconds}), 0)::float` }).from(userSessions).where(sql`DATE(${userSessions.loginAt}) = ${today}::date`);
-    const [failedLogins] = await db.select({ count: sql<number>`count(*)::int` }).from(securityEvents).where(and(eq(securityEvents.eventType, 'FAILED_LOGIN'), sql`DATE(${securityEvents.createdAt}) = ${today}::date`));
-    const [suspicious] = await db.select({ count: sql<number>`count(*)::int` }).from(securityEvents).where(or(eq(securityEvents.eventType, 'ACCOUNT_LOCKED'), eq(securityEvents.eventType, 'UNAUTHORIZED_ACCESS')));
+      const [
+        totalRegisteredUsers,
+        activeSessions,
+        usersLoggedInTodayIds,
+        loginEventsToday,
+        avgDurationAgg,
+        todayActiveAgg,
+        failedLoginAttempts,
+        suspiciousAccessAttempts,
+      ] = await Promise.all([
+        User.countDocuments({}),
+        UserSession.countDocuments({ sessionStatus: 'Active' }),
+        UserSession.distinct('userId', { loginAt: todayRange }),
+        UserSession.countDocuments({ loginAt: todayRange }),
+        UserSession.aggregate([
+          { $group: { _id: null, avgSec: { $avg: '$sessionDurationSeconds' } } },
+        ]),
+        UserSession.aggregate([
+          { $match: { loginAt: todayRange } },
+          { $group: { _id: null, sumSec: { $sum: '$activeDurationSeconds' } } },
+        ]),
+        SecurityEvent.countDocuments({ eventType: 'FAILED_LOGIN', createdAt: todayRange }),
+        SecurityEvent.countDocuments({
+          eventType: { $in: ['ACCOUNT_LOCKED', 'UNAUTHORIZED_ACCESS'] },
+        }),
+      ]);
 
-    res.json({
-      totalRegisteredUsers: regUsers?.count || 0,
-      activeSessions: actSessions?.count || 0,
-      usersLoggedInToday: usersToday?.count || 0,
-      loginEventsToday: loginsToday?.count || 0,
-      avgSessionDurationMinutes: Math.round(((avgDuration?.avgSec || 0) / 60) * 10) / 10,
-      totalActiveUsageMinutesToday: Math.round(((totalActiveSec?.sumSec || 0) / 60) * 10) / 10,
-      failedLoginAttempts: failedLogins?.count || 0,
-      suspiciousAccessAttempts: suspicious?.count || 0,
-    });
-  } catch (error: any) {
-    console.error('Monitoring summary error:', error);
-    res.status(500).json({ error: 'Failed to fetch monitoring summary' });
+      const avgSec = avgDurationAgg[0]?.avgSec || 0;
+      const sumSec = todayActiveAgg[0]?.sumSec || 0;
+
+      res.json({
+        totalRegisteredUsers,
+        activeSessions,
+        usersLoggedInToday: usersLoggedInTodayIds.length,
+        loginEventsToday,
+        avgSessionDurationMinutes: Math.round((avgSec / 60) * 10) / 10,
+        totalActiveUsageMinutesToday: Math.round((sumSec / 60) * 10) / 10,
+        failedLoginAttempts,
+        suspiciousAccessAttempts,
+      });
+    } catch (error: any) {
+      console.error('Monitoring summary error:', error);
+      res.status(500).json({ error: 'Failed to fetch monitoring summary' });
+    }
   }
-});
+);
 
-// Admin Sessions List with filters
-apiRouter.get('/monitoring/sessions', requireAuth, requirePermission('activity.view'), async (req: AuthRequest, res: Response) => {
-  try {
-    await expireStaleSessions();
-    const { search, role, status, date } = req.query;
+apiRouter.get(
+  '/monitoring/sessions',
+  requireAuth,
+  requirePermission('activity.view'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      await expireStaleSessions();
+      const { search, role, status, date } = req.query;
 
-    let query = db
-      .select({
-        session: userSessions,
-        user: {
-          id: users.id,
-          name: users.name,
-          email: users.email,
-          role: users.role,
-          department: users.department,
-        },
-      })
-      .from(userSessions)
-      .leftJoin(users, eq(userSessions.userId, users.id));
-
-    const conditions = [];
-
-    if (status && status !== 'all') {
-      conditions.push(eq(userSessions.sessionStatus, String(status)));
-    }
-    if (role && role !== 'all') {
-      conditions.push(eq(users.role, String(role)));
-    }
-    if (date) {
-      conditions.push(sql`DATE(${userSessions.loginAt}) = ${String(date)}::date`);
-    }
-    if (search) {
-      const q = `%${String(search).trim()}%`;
-      conditions.push(or(like(users.name, q), like(users.email, q), like(userSessions.sessionId, q)));
-    }
-
-    if (conditions.length > 0) {
-      query = query.where(and(...conditions)) as any;
-    }
-
-    query = query.orderBy(desc(userSessions.loginAt)).limit(100) as any;
-    const records = await query;
-
-    // Enrich with page view counts and last module from user_activity_logs
-    const sessionIds = records.map((r) => r.session.sessionId);
-    let activitiesMap: Record<string, { count: number; lastModule: string }> = {};
-
-    if (sessionIds.length > 0) {
-      const acts = await db
-        .select({
-          sessionId: userActivityLogs.sessionId,
-          moduleName: userActivityLogs.moduleName,
-          eventTimestamp: userActivityLogs.eventTimestamp,
-        })
-        .from(userActivityLogs)
-        .where(inArray(userActivityLogs.sessionId, sessionIds))
-        .orderBy(desc(userActivityLogs.eventTimestamp));
-
-      for (const a of acts) {
-        if (!a.sessionId) continue;
-        if (!activitiesMap[a.sessionId]) {
-          activitiesMap[a.sessionId] = { count: 0, lastModule: a.moduleName };
-        }
-        activitiesMap[a.sessionId].count += 1;
+      const filter: Record<string, any> = {};
+      if (status && status !== 'all') {
+        filter.sessionStatus = String(status);
       }
+      if (date) {
+        const bounds = getUtcDayBounds(String(date));
+        if (bounds) filter.loginAt = { $gte: bounds.start, $lte: bounds.end };
+      }
+
+      // If filtering by role or search on user fields, pre-query matching user IDs
+      let roleUserIds: number[] | null = null;
+      if (role && role !== 'all') {
+        const roleUsers = await User.find({ role: String(role) }).select({ id: 1, _id: 0 }).lean();
+        roleUserIds = roleUsers.map((u) => u.id);
+        filter.userId = { $in: roleUserIds };
+      }
+
+      if (search) {
+        const regex = new RegExp(escapeRegex(String(search).trim()), 'i');
+        const matchedUsers = await User.find({
+          $or: [{ name: regex }, { email: regex }],
+        })
+          .select({ id: 1, _id: 0 })
+          .lean();
+        const matchedUserIds = matchedUsers.map((u) => u.id);
+        filter.$or = [
+          { sessionId: regex },
+          ...(matchedUserIds.length > 0 ? [{ userId: { $in: matchedUserIds } }] : []),
+        ];
+      }
+
+      const records = await UserSession.find(filter).sort({ loginAt: -1 }).limit(100).lean();
+      const userMap = await getUserSummaryMap(records.map((r) => r.userId));
+
+      const sessionIds = records.map((r) => r.sessionId);
+      const activitiesMap: Record<string, { count: number; lastModule: string }> = {};
+
+      if (sessionIds.length > 0) {
+        const acts = await UserActivityLog.find({ sessionId: { $in: sessionIds } })
+          .select({ sessionId: 1, moduleName: 1, eventTimestamp: 1, _id: 0 })
+          .sort({ eventTimestamp: -1 })
+          .lean();
+
+        for (const a of acts) {
+          if (!a.sessionId) continue;
+          if (!activitiesMap[a.sessionId]) {
+            activitiesMap[a.sessionId] = { count: 0, lastModule: a.moduleName };
+          }
+          activitiesMap[a.sessionId].count += 1;
+        }
+      }
+
+      const enriched = records.map((s) => {
+        const u = userMap.get(s.userId);
+        return {
+          ...cleanDoc(s),
+          user: u
+            ? {
+                id: u.id,
+                name: u.name,
+                email: u.email,
+                role: u.role,
+                department: u.department,
+              }
+            : null,
+          pageViewsCount: activitiesMap[s.sessionId]?.count || 0,
+          lastModule: activitiesMap[s.sessionId]?.lastModule || 'Dashboard',
+        };
+      });
+
+      res.json(enriched);
+    } catch (error: any) {
+      console.error('Monitoring sessions error:', error);
+      res.status(500).json({ error: 'Failed to fetch sessions' });
     }
-
-    const enriched = records.map((r) => ({
-      ...r.session,
-      user: r.user,
-      pageViewsCount: activitiesMap[r.session.sessionId]?.count || 0,
-      lastModule: activitiesMap[r.session.sessionId]?.lastModule || 'Dashboard',
-    }));
-
-    res.json(enriched);
-  } catch (error: any) {
-    console.error('Monitoring sessions error:', error);
-    res.status(500).json({ error: 'Failed to fetch sessions' });
   }
-});
+);
 
-// Admin Chronological User Activity Logs Timeline
-apiRouter.get('/monitoring/activities', requireAuth, requirePermission('activity.view'), async (req: AuthRequest, res: Response) => {
-  try {
-    const { userId, sessionId, module, eventType, result, date, limit } = req.query;
+apiRouter.get(
+  '/monitoring/activities',
+  requireAuth,
+  requirePermission('activity.view'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId, sessionId, module, eventType, result, date, limit } = req.query;
 
-    let query = db
-      .select({
-        activity: userActivityLogs,
-        user: {
-          id: users.id,
-          name: users.name,
-          email: users.email,
-          role: users.role,
+      const filter: Record<string, any> = {};
+      if (userId) {
+        const parsedUserId = parseNumericId(String(userId));
+        if (parsedUserId) filter.userId = parsedUserId;
+      }
+      if (sessionId) filter.sessionId = String(sessionId);
+      if (module && module !== 'all') filter.moduleName = String(module);
+      if (eventType && eventType !== 'all') filter.eventType = String(eventType);
+      if (result && result !== 'all') filter.result = String(result);
+      if (date) {
+        const bounds = getUtcDayBounds(String(date));
+        if (bounds) filter.eventTimestamp = { $gte: bounds.start, $lte: bounds.end };
+      }
+
+      const maxLimit = Math.min(parseOptionalInt(limit) ?? 150, 300);
+      const list = await UserActivityLog.find(filter)
+        .sort({ eventTimestamp: -1 })
+        .limit(maxLimit)
+        .lean();
+      const userMap = await getUserSummaryMap(list.map((a) => a.userId));
+
+      res.json(
+        list.map((a) => {
+          const u = userMap.get(a.userId);
+          return {
+            ...cleanDoc(a),
+            user: u ? { id: u.id, name: u.name, email: u.email, role: u.role } : null,
+          };
+        })
+      );
+    } catch (error: any) {
+      console.error('Monitoring activities error:', error);
+      res.status(500).json({ error: 'Failed to fetch activities' });
+    }
+  }
+);
+
+apiRouter.post(
+  '/monitoring/sessions/:id/revoke',
+  requireAuth,
+  requirePermission('activity.manage'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const sId = parseNumericId(req.params.id);
+      if (!sId) return res.status(400).json({ error: 'Invalid session ID' });
+      const now = new Date();
+
+      const sess = await UserSession.findOne({ id: sId }).lean();
+      if (!sess) {
+        return res.status(404).json({ error: 'Session record not found' });
+      }
+
+      const duration = Math.max(
+        1,
+        Math.round((now.getTime() - new Date(sess.loginAt).getTime()) / 1000)
+      );
+
+      const updated = await UserSession.findOneAndUpdate(
+        { id: sId },
+        {
+          $set: {
+            sessionStatus: 'Revoked',
+            logoutReason: 'Admin Revoked',
+            logoutAt: now,
+            sessionDurationSeconds: duration,
+            updatedAt: now,
+          },
         },
-      })
-      .from(userActivityLogs)
-      .leftJoin(users, eq(userActivityLogs.userId, users.id));
+        { new: true }
+      ).lean();
 
-    const conditions = [];
+      await recordLogoutHistory({
+        sessionId: sess.sessionId,
+        status: 'Revoked',
+        reason: 'Admin Revoked',
+      });
 
-    if (userId) {
-      conditions.push(eq(userActivityLogs.userId, parseInt(String(userId), 10)));
-    }
-    if (sessionId) {
-      conditions.push(eq(userActivityLogs.sessionId, String(sessionId)));
-    }
-    if (module && module !== 'all') {
-      conditions.push(eq(userActivityLogs.moduleName, String(module)));
-    }
-    if (eventType && eventType !== 'all') {
-      conditions.push(eq(userActivityLogs.eventType, String(eventType)));
-    }
-    if (result && result !== 'all') {
-      conditions.push(eq(userActivityLogs.result, String(result)));
-    }
-    if (date) {
-      conditions.push(sql`DATE(${userActivityLogs.eventTimestamp}) = ${String(date)}::date`);
-    }
+      await logSecurityEvent({
+        eventType: 'SESSION_REVOKED',
+        userId: sess.userId,
+        ipAddress:
+          req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress,
+        userAgent: req.headers['user-agent'],
+        details: `Administrator ${req.user?.name} revoked active session ${sess.sessionId} for user ID ${sess.userId}`,
+      });
 
-    if (conditions.length > 0) {
-      query = query.where(and(...conditions)) as any;
+      await logUserActivity({
+        userId: req.user!.id,
+        sessionId: req.sessionId,
+        eventType: 'Update',
+        moduleName: 'Monitoring',
+        pagePath: '/monitoring',
+        actionName: `Revoked session #${sess.id}`,
+        recordType: 'Session',
+        recordId: String(sess.id),
+        result: 'Success',
+        metadata: { targetUserId: sess.userId, revokedSessionId: sess.sessionId },
+      });
+
+      res.json({
+        success: true,
+        message: 'User session has been revoked successfully',
+        session: cleanDoc(updated),
+      });
+    } catch (error: any) {
+      console.error('Revoke session error:', error);
+      res.status(500).json({ error: 'Failed to revoke session' });
     }
-
-    const maxLimit = Math.min(parseInt(String(limit || 150), 10), 300);
-    query = query.orderBy(desc(userActivityLogs.eventTimestamp)).limit(maxLimit) as any;
-
-    const list = await query;
-    res.json(list.map((item) => ({ ...item.activity, user: item.user })));
-  } catch (error: any) {
-    console.error('Monitoring activities error:', error);
-    res.status(500).json({ error: 'Failed to fetch activities' });
   }
-});
+);
 
-// Admin Session Revocation Action
-apiRouter.post('/monitoring/sessions/:id/revoke', requireAuth, requirePermission('activity.manage'), async (req: AuthRequest, res: Response) => {
-  try {
-    const sId = parseInt(req.params.id, 10);
-    const now = new Date();
-
-    const matches = await db.select().from(userSessions).where(eq(userSessions.id, sId)).limit(1);
-    if (matches.length === 0) {
-      return res.status(404).json({ error: 'Session record not found' });
+apiRouter.get(
+  '/monitoring/security-events',
+  requireAuth,
+  requirePermission('activity.view'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const events = await SecurityEvent.find({}).sort({ createdAt: -1 }).limit(100).lean();
+      res.json(events.map((e) => cleanDoc(e)));
+    } catch {
+      res.status(500).json({ error: 'Failed to fetch security events' });
     }
-
-    const sess = matches[0];
-    const duration = Math.max(1, Math.round((now.getTime() - new Date(sess.loginAt).getTime()) / 1000));
-
-    const [updated] = await db
-      .update(userSessions)
-      .set({
-        sessionStatus: 'Revoked',
-        logoutReason: 'Admin Revoked',
-        logoutAt: now,
-        sessionDurationSeconds: duration,
-        updatedAt: now,
-      })
-      .where(eq(userSessions.id, sId))
-      .returning();
-
-    await recordLogoutHistory({
-      sessionId: sess.sessionId,
-      status: 'Revoked',
-      reason: 'Admin Revoked',
-    });
-
-    await logSecurityEvent({
-      eventType: 'SESSION_REVOKED',
-      userId: sess.userId,
-      ipAddress: req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress,
-      userAgent: req.headers['user-agent'],
-      details: `Administrator ${req.user?.name} revoked active session ${sess.sessionId} for user ID ${sess.userId}`,
-    });
-
-    await logUserActivity({
-      userId: req.user!.id,
-      sessionId: req.sessionId,
-      eventType: 'Update',
-      moduleName: 'Monitoring',
-      pagePath: '/monitoring',
-      actionName: `Revoked session #${sess.id}`,
-      recordType: 'Session',
-      recordId: String(sess.id),
-      result: 'Success',
-      metadata: { targetUserId: sess.userId, revokedSessionId: sess.sessionId },
-    });
-
-    res.json({ success: true, message: 'User session has been revoked successfully', session: updated });
-  } catch (error: any) {
-    console.error('Revoke session error:', error);
-    res.status(500).json({ error: 'Failed to revoke session' });
   }
-});
-
-// Admin Security Events Trail
-apiRouter.get('/monitoring/security-events', requireAuth, requirePermission('activity.view'), async (req: AuthRequest, res: Response) => {
-  try {
-    const events = await db.select().from(securityEvents).orderBy(desc(securityEvents.createdAt)).limit(100);
-    res.json(events);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to fetch security events' });
-  }
-});
-
+);

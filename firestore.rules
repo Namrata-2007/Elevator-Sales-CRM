@@ -1,0 +1,136 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Hardened Global Primitives ----
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'trimbakenamrata60@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // ---- Validation Blueprints (Synchronized with firebase-blueprint.json) ----
+    function isValidUserPreference(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'defaultTab',
+        'compactDensity',
+        'notificationsEnabled',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'defaultTab',
+        'compactDensity',
+        'notificationsEnabled',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId.size() >= 1
+      && data.ownerId.size() <= 128
+      && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.defaultTab is string
+      && data.defaultTab.size() <= 32
+      && data.defaultTab in [
+        'dashboard',
+        'leads',
+        'visits',
+        'enquiries',
+        'quotations',
+        'followups',
+        'calls',
+        'reports'
+      ]
+      && data.compactDensity is bool
+      && data.notificationsEnabled is bool
+      && data.updatedAt is timestamp
+      && data.updatedAt == request.time;
+    }
+
+    // ---- /users/{userId}/preferences/{prefId} ----
+    match /users/{userId}/preferences/{prefId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(prefId)
+        && (isOwner(userId) || isAdmin());
+
+      allow list: if isSignedIn()
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidId(prefId)
+        && isValidUserPreference(incoming())
+        && incoming().ownerId == request.auth.uid
+        && userId == request.auth.uid;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidId(prefId)
+        && isValidUserPreference(incoming())
+        && incoming().ownerId == existing().ownerId
+        && (
+          (isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'defaultTab',
+              'compactDensity',
+              'notificationsEnabled',
+              'updatedAt'
+            ]))
+          || isAdmin()
+        );
+
+      allow delete: if isVerified()
+        && isValidId(userId)
+        && isValidId(prefId)
+        && (isOwner(userId) || isAdmin());
+    }
+
+    // ---- /admins/{userId} (Trusted Server/Console Registry Only) ----
+    match /admins/{userId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId;
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- /test/{docId} (Startup Connectivity Probe Path) ----
+    match /test/{docId} {
+      allow read, write: if false;
+    }
+  }
+}

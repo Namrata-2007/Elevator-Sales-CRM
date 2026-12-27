@@ -1,8 +1,14 @@
 import { Request, Response, NextFunction } from 'express';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import { db } from '../db/index.ts';
-import { users, rolePermissions, auditLogs, userSessions, userActivityLogs, securityEvents } from '../db/schema.ts';
-import { eq, and, sql } from 'drizzle-orm';
+import { getNextSequence } from '../db/index.ts';
+import {
+  User,
+  RolePermission,
+  AuditLog,
+  UserSession,
+  UserActivityLog,
+  SecurityEvent,
+} from '../db/schema.ts';
 import { UserRole } from '../types/crm.ts';
 
 export interface AuthUser {
@@ -26,12 +32,14 @@ export interface AuthRequest extends Request {
 }
 
 // Helper to load effective permissions for a user
-export async function loadUserPermissions(role: string, customPermissionsJson?: string | null): Promise<string[]> {
+export async function loadUserPermissions(
+  role: string,
+  customPermissionsJson?: string | null
+): Promise<string[]> {
   try {
-    const defaultPerms = await db
-      .select({ permission: rolePermissions.permission, granted: rolePermissions.granted })
-      .from(rolePermissions)
-      .where(and(eq(rolePermissions.role, role), eq(rolePermissions.granted, true)));
+    const defaultPerms = await RolePermission.find({ role, granted: true })
+      .select({ permission: 1, _id: 0 })
+      .lean();
 
     const permsSet = new Set<string>(defaultPerms.map((p) => p.permission));
 
@@ -99,7 +107,9 @@ export async function logAuditEvent(params: {
   ipAddress?: string | null;
 }) {
   try {
-    await db.insert(auditLogs).values({
+    const id = await getNextSequence('audit_logs');
+    await AuditLog.create({
+      id,
       userId: params.userId || null,
       userName: params.userName || 'System',
       userRole: params.userRole || 'admin',
@@ -118,7 +128,7 @@ export async function logAuditEvent(params: {
 export async function logUserActivity(params: {
   userId: number;
   sessionId?: string | null;
-  eventType: string; // 'Page View' | 'Create' | 'Update' | 'Delete' | 'Export' | 'Login' | 'Logout' | 'Access Denied' | 'Heartbeat'
+  eventType: string;
   moduleName: string;
   pagePath: string;
   actionName: string;
@@ -128,8 +138,14 @@ export async function logUserActivity(params: {
   metadata?: any;
 }) {
   try {
-    const metaStr = params.metadata ? (typeof params.metadata === 'string' ? params.metadata : JSON.stringify(params.metadata)) : null;
-    await db.insert(userActivityLogs).values({
+    const metaStr = params.metadata
+      ? typeof params.metadata === 'string'
+        ? params.metadata
+        : JSON.stringify(params.metadata)
+      : null;
+    const id = await getNextSequence('user_activity_logs');
+    await UserActivityLog.create({
+      id,
       userId: params.userId,
       sessionId: params.sessionId || null,
       eventType: params.eventType,
@@ -138,6 +154,7 @@ export async function logUserActivity(params: {
       actionName: params.actionName,
       recordType: params.recordType || null,
       recordId: params.recordId ? String(params.recordId) : null,
+      eventTimestamp: new Date(),
       result: params.result || 'Success',
       metadata: metaStr,
     });
@@ -156,7 +173,9 @@ export async function logSecurityEvent(params: {
   details?: string | null;
 }) {
   try {
-    await db.insert(securityEvents).values({
+    const id = await getNextSequence('security_events');
+    await SecurityEvent.create({
+      id,
       eventType: params.eventType,
       email: params.email || null,
       userId: params.userId || null,
@@ -186,8 +205,7 @@ export const requireAuth = async (
     return res.status(401).json({ error: 'Unauthorized: Missing or invalid token header' });
   }
 
-  const rawToken = authHeader.split('Bearer ')[1].trim();
-  const token = rawToken;
+  const token = authHeader.split('Bearer ')[1].trim();
 
   try {
     let targetUser: any = null;
@@ -196,16 +214,9 @@ export const requireAuth = async (
 
     // 1. Session Token Authentication (`sess_...`)
     if (token.startsWith('sess_')) {
-      const match = await db
-        .select()
-        .from(userSessions)
-        .where(eq(userSessions.sessionId, token))
-        .limit(1);
+      sessionRecord = await UserSession.findOne({ sessionId: token }).lean();
 
-      if (match.length > 0) {
-        sessionRecord = match[0];
-
-        // Check Session Status
+      if (sessionRecord) {
         if (sessionRecord.sessionStatus === 'Logged Out') {
           return res.status(401).json({ error: 'Session has been logged out. Please sign in again.' });
         }
@@ -213,10 +224,11 @@ export const requireAuth = async (
           return res.status(401).json({ error: 'Session was revoked by an administrator.' });
         }
         if (sessionRecord.sessionStatus === 'Expired') {
-          return res.status(401).json({ error: 'Session has expired due to inactivity. Please sign in again.' });
+          return res.status(401).json({
+            error: 'Session has expired due to inactivity. Please sign in again.',
+          });
         }
 
-        // Check Idle Timeout & Max Lifetime
         const lastAct = new Date(sessionRecord.lastActivityAt).getTime();
         const loginAt = new Date(sessionRecord.loginAt).getTime();
         const idleTime = now.getTime() - lastAct;
@@ -224,16 +236,18 @@ export const requireAuth = async (
 
         if (idleTime > MAX_IDLE_MS || totalLife > MAX_SESSION_MS) {
           const duration = Math.max(1, Math.round((lastAct - loginAt) / 1000));
-          await db
-            .update(userSessions)
-            .set({
-              sessionStatus: 'Expired',
-              logoutReason: idleTime > MAX_IDLE_MS ? 'Idle Timeout' : 'Session Expired',
-              logoutAt: now,
-              sessionDurationSeconds: duration,
-              updatedAt: now,
-            })
-            .where(eq(userSessions.id, sessionRecord.id));
+          await UserSession.updateOne(
+            { id: sessionRecord.id },
+            {
+              $set: {
+                sessionStatus: 'Expired',
+                logoutReason: idleTime > MAX_IDLE_MS ? 'Idle Timeout' : 'Session Expired',
+                logoutAt: now,
+                sessionDurationSeconds: duration,
+                updatedAt: now,
+              },
+            }
+          );
 
           await logUserActivity({
             userId: sessionRecord.userId,
@@ -246,14 +260,12 @@ export const requireAuth = async (
             metadata: { idleMinutes: Math.round(idleTime / 60000) },
           });
 
-          return res.status(401).json({ error: 'Session has expired due to inactivity. Please sign in again.' });
+          return res.status(401).json({
+            error: 'Session has expired due to inactivity. Please sign in again.',
+          });
         }
 
-        // Session is Active: fetch user
-        const u = await db.select().from(users).where(eq(users.id, sessionRecord.userId)).limit(1);
-        if (u.length > 0) {
-          targetUser = u[0];
-        }
+        targetUser = await User.findOne({ id: sessionRecord.userId }).select('-passwordHash').lean();
       }
     }
 
@@ -265,39 +277,28 @@ export const requireAuth = async (
         const safeEmail = (email || `${uid}@apexelevators.com`).trim().toLowerCase();
         const safeName = name || safeEmail.split('@')[0];
 
-        const existingByUid = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
-        if (existingByUid.length > 0) {
-          targetUser = existingByUid[0];
-        } else {
-          // Check if an authorized user record already exists by email (case-insensitive)
-          const existingByEmail = await db
-            .select()
-            .from(users)
-            .where(sql`LOWER(${users.email}) = ${safeEmail}`)
-            .limit(1);
+        targetUser = await User.findOne({ uid }).select('-passwordHash').lean();
+        if (!targetUser) {
+          const existingByEmail = await User.findOne({ email: safeEmail })
+            .select('-passwordHash')
+            .lean();
 
-          if (existingByEmail.length > 0) {
-            const [linkedUser] = await db
-              .update(users)
-              .set({ uid, updatedAt: now })
-              .where(eq(users.id, existingByEmail[0].id))
-              .returning();
-            targetUser = linkedUser || existingByEmail[0];
+          if (existingByEmail) {
+            await User.updateOne({ id: existingByEmail.id }, { $set: { uid, updatedAt: now } });
+            targetUser = { ...existingByEmail, uid };
           } else {
-            // Provision standard non-privileged account on first verified SSO login
-            const [newUser] = await db
-              .insert(users)
-              .values({
-                uid,
-                email: safeEmail,
-                name: safeName,
-                role: 'executive',
-                department: 'Field Sales',
-                isActive: true,
-              })
-              .returning();
-
-            targetUser = newUser;
+            const newId = await getNextSequence('users');
+            const created = await User.create({
+              id: newId,
+              uid,
+              email: safeEmail,
+              name: safeName,
+              role: 'executive',
+              department: 'Field Sales',
+              isActive: true,
+            });
+            targetUser = created.toObject();
+            delete targetUser.passwordHash;
           }
         }
       } catch (verifyErr: any) {
@@ -306,16 +307,25 @@ export const requireAuth = async (
     }
 
     if (!targetUser) {
-      return res.status(401).json({ error: 'Unauthorized: Invalid or expired authentication session. Please sign in again.' });
+      return res.status(401).json({
+        error: 'Unauthorized: Invalid or expired authentication session. Please sign in again.',
+      });
     }
 
     // Reject deactivated users immediately
     if (!targetUser.isActive) {
       if (sessionRecord) {
-        await db
-          .update(userSessions)
-          .set({ sessionStatus: 'Revoked', logoutReason: 'Admin Revoked', logoutAt: now, updatedAt: now })
-          .where(eq(userSessions.id, sessionRecord.id));
+        await UserSession.updateOne(
+          { id: sessionRecord.id },
+          {
+            $set: {
+              sessionStatus: 'Revoked',
+              logoutReason: 'Admin Revoked',
+              logoutAt: now,
+              updatedAt: now,
+            },
+          }
+        );
       }
       return res.status(403).json({
         error: 'This account has been deactivated. Please contact your system administrator.',
@@ -325,42 +335,43 @@ export const requireAuth = async (
     // Ensure an active session record exists in user_sessions for verified Firebase Auth sessions
     if (!sessionRecord) {
       if (headerSessionId && headerSessionId.startsWith('sess_')) {
-        const byHeader = await db
-          .select()
-          .from(userSessions)
-          .where(and(eq(userSessions.sessionId, headerSessionId), eq(userSessions.userId, targetUser.id)))
-          .limit(1);
-        if (byHeader.length > 0 && byHeader[0].sessionStatus === 'Active') {
-          sessionRecord = byHeader[0];
+        const byHeader = await UserSession.findOne({
+          sessionId: headerSessionId,
+          userId: targetUser.id,
+          sessionStatus: 'Active',
+        }).lean();
+        if (byHeader) {
+          sessionRecord = byHeader;
         }
       }
 
       if (!sessionRecord) {
-        const existingActive = await db
-          .select()
-          .from(userSessions)
-          .where(and(eq(userSessions.userId, targetUser.id), eq(userSessions.sessionStatus, 'Active')))
-          .limit(1);
+        const existingActive = await UserSession.findOne({
+          userId: targetUser.id,
+          sessionStatus: 'Active',
+        }).lean();
 
-        if (existingActive.length > 0) {
-          sessionRecord = existingActive[0];
+        if (existingActive) {
+          sessionRecord = existingActive;
         } else {
-          const ip = req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress || '127.0.0.1';
+          const ip =
+            req.headers['x-forwarded-for']?.toString().split(',')[0] ||
+            req.socket.remoteAddress ||
+            '127.0.0.1';
           const ua = req.headers['user-agent'] || 'Browser Client';
           const freshSessId = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
-          const [newSess] = await db
-            .insert(userSessions)
-            .values({
-              userId: targetUser.id,
-              sessionId: freshSessId,
-              loginAt: now,
-              lastActivityAt: now,
-              sessionStatus: 'Active',
-              ipAddress: ip,
-              userAgent: ua,
-            })
-            .returning();
-          sessionRecord = newSess;
+          const newId = await getNextSequence('user_sessions');
+          const created = await UserSession.create({
+            id: newId,
+            userId: targetUser.id,
+            sessionId: freshSessId,
+            loginAt: now,
+            lastActivityAt: now,
+            sessionStatus: 'Active',
+            ipAddress: ip,
+            userAgent: ua,
+          });
+          sessionRecord = created.toObject();
         }
       }
     }
@@ -369,17 +380,18 @@ export const requireAuth = async (
     if (sessionRecord && sessionRecord.sessionStatus === 'Active') {
       const loginTime = new Date(sessionRecord.loginAt).getTime();
       const currentDuration = Math.max(1, Math.round((now.getTime() - loginTime) / 1000));
-      await db
-        .update(userSessions)
-        .set({
-          lastActivityAt: now,
-          sessionDurationSeconds: currentDuration,
-          updatedAt: now,
-        })
-        .where(eq(userSessions.id, sessionRecord.id));
+      await UserSession.updateOne(
+        { id: sessionRecord.id },
+        {
+          $set: {
+            lastActivityAt: now,
+            sessionDurationSeconds: currentDuration,
+            updatedAt: now,
+          },
+        }
+      );
     }
 
-    // Load effective permissions
     const permissions = await loadUserPermissions(targetUser.role, targetUser.customPermissions);
 
     req.user = {
@@ -416,7 +428,6 @@ export const requirePermission = (permission: string) => {
     }
 
     if (!req.user.permissions.includes(permission)) {
-      // Record security denial event in user_activity_logs & security_events
       await logUserActivity({
         userId: req.user.id,
         sessionId: req.sessionId,
@@ -432,7 +443,8 @@ export const requirePermission = (permission: string) => {
         eventType: 'UNAUTHORIZED_ACCESS',
         email: req.user.email,
         userId: req.user.id,
-        ipAddress: req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress,
+        ipAddress:
+          req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress,
         userAgent: req.headers['user-agent'],
         details: `User '${req.user.email}' (role: ${req.user.role}) denied access to ${req.originalUrl}. Missing '${permission}'.`,
       });
@@ -457,7 +469,6 @@ export const requireRole = (allowedRoles: UserRole[]) => {
     }
 
     if (!allowedRoles.includes(req.user.role)) {
-      // Record security event
       await logUserActivity({
         userId: req.user.id,
         sessionId: req.sessionId,
@@ -473,7 +484,8 @@ export const requireRole = (allowedRoles: UserRole[]) => {
         eventType: 'UNAUTHORIZED_ACCESS',
         email: req.user.email,
         userId: req.user.id,
-        ipAddress: req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress,
+        ipAddress:
+          req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress,
         userAgent: req.headers['user-agent'],
         details: `User '${req.user.email}' (role: ${req.user.role}) attempted action requiring [${allowedRoles.join(', ')}].`,
       });
