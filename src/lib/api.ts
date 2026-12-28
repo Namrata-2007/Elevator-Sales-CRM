@@ -22,6 +22,9 @@ import {
   LoginHistoryRecord,
   PageVisitRecord,
   AnalyticsActivityRecord,
+  ClientProject,
+  EmailDeliveryResult,
+  OwnerEmployeeSummary,
 } from '../types/crm.ts';
 import { getVisitorIdHint, getVisitorSessionIdHint } from './visitorTracker.ts';
 
@@ -228,7 +231,7 @@ export const api = {
 
   // Users
   getUsers: () => request<User[]>('/users'),
-  createUser: (data: Partial<User>) =>
+  createUser: (data: Partial<User> & { password?: string }) =>
     request<User>('/users', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -479,4 +482,44 @@ export const api = {
     a.remove();
     URL.revokeObjectURL(url);
   },
+
+  // Public Company Info (safe for Client Portal & printable receipts)
+  getPublicCompany: () =>
+    request<CompanySettings & { emailConfigured?: boolean }>('/public/company'),
+
+  // Client Projects & Receipts
+  getClientProjects: (params: Record<string, string> = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request<ClientProject[]>(`/client-projects${q ? `?${q}` : ''}`);
+  },
+  getClientProject: (id: number) => request<ClientProject>(`/client-projects/${id}`),
+  createClientProject: (data: Partial<ClientProject>) =>
+    request<{ project: ClientProject; emailResult: EmailDeliveryResult }>('/client-projects', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateClientProject: (id: number, data: Partial<ClientProject>) =>
+    request<ClientProject>(`/client-projects/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  completeClientProject: (id: number) =>
+    request<{ project: ClientProject; emailResult: EmailDeliveryResult }>(
+      `/client-projects/${id}/complete`,
+      {
+        method: 'POST',
+      }
+    ),
+  deleteClientProject: (id: number) =>
+    request<{ success: boolean }>(`/client-projects/${id}`, {
+      method: 'DELETE',
+    }),
+
+  // Owner Admin Panel
+  getOwnerEmployees: () => request<OwnerEmployeeSummary[]>('/owner/employees'),
+  resetEmployeePassword: (id: number, newPassword: string) =>
+    request<{ success: boolean; message: string }>(`/owner/employees/${id}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    }),
 };

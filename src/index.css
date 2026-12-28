@@ -78,11 +78,60 @@
 }
 
 @media print {
-  aside, header, button {
+  @page {
+    size: A4;
+    margin: 12mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  aside,
+  header,
+  nav,
+  button,
+  .no-print {
     display: none !important;
   }
+
   main {
     padding: 0 !important;
+    margin: 0 !important;
     overflow: visible !important;
   }
+
+  body.printing-receipt * {
+    visibility: hidden;
+  }
+
+  body.printing-receipt .printable-receipt,
+  body.printing-receipt .printable-receipt * {
+    visibility: visible;
+  }
+
+  body.printing-receipt .printable-receipt {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    z-index: 99999 !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
 }
+
+.print-only {
+  display: none;
+}
+

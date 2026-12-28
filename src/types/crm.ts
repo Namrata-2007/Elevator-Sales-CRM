@@ -1,12 +1,55 @@
 export type UserRole =
+  | 'owner'
   | 'admin'
   | 'manager'
+  | 'employee'
   | 'executive'
   | 'telecaller'
   | 'engineer'
   | 'commercial'
   | 'director'
+  | 'client'
   | 'customer';
+
+export function isOwnerRole(role?: string | null): boolean {
+  return role === 'owner' || role === 'admin';
+}
+
+export function isClientRole(role?: string | null): boolean {
+  return role === 'client' || role === 'customer';
+}
+
+export function isEmployeeRole(role?: string | null): boolean {
+  return Boolean(role) && !isOwnerRole(role) && !isClientRole(role);
+}
+
+export function getRoleDisplayLabel(role?: string | null): string {
+  switch (role) {
+    case 'owner':
+      return 'Owner';
+    case 'admin':
+      return 'Owner / Admin';
+    case 'employee':
+      return 'Company Employee';
+    case 'executive':
+      return 'Sales Executive';
+    case 'manager':
+      return 'Sales Manager';
+    case 'telecaller':
+      return 'Telecaller';
+    case 'engineer':
+      return 'Site Engineer';
+    case 'commercial':
+      return 'Commercial Team';
+    case 'director':
+      return 'Director';
+    case 'client':
+    case 'customer':
+      return 'Client';
+    default:
+      return role || 'User';
+  }
+}
 
 export interface User {
   id: number;
@@ -26,6 +69,7 @@ export interface User {
   } | null;
   customPermissions?: string | null;
   permissions?: string[];
+  hasPassword?: boolean;
   isActive: boolean;
   createdAt?: string;
 }
@@ -630,3 +674,76 @@ export interface VisitorDetailResponse {
   loginHistory: LoginHistoryRecord[];
   activities: AnalyticsActivityRecord[];
 }
+
+export type ClientProjectStatus = 'Submitted' | 'In Progress' | 'Completed';
+
+export interface ClientProject {
+  id: number;
+  receiptId: string;
+  clientUserId?: number | null;
+  clientName: string;
+  companyName?: string | null;
+  clientEmail: string;
+  clientPhone: string;
+  projectName: string;
+  projectLocation: string;
+  buildingType: string;
+  numberOfFloors: number;
+  liftType: string;
+  liftQuantity: number;
+  ratedCapacity: string;
+  ratedSpeed?: string | null;
+  machineRoom?: string | null;
+  doorType?: string | null;
+  shaftDimensions?: string | null;
+  pitDepth?: string | null;
+  overheadClearance?: string | null;
+  interiorFinish?: string | null;
+  estimatedBudget?: number | null;
+  specialRequirements?: string | null;
+  status: ClientProjectStatus;
+  confirmationEmailSent: boolean;
+  confirmationEmailSentAt?: string | null;
+  completionEmailSent: boolean;
+  completionEmailSentAt?: string | null;
+  emailStatusNote?: string | null;
+  assignedEmployeeId?: number | null;
+  assignedEmployee?: {
+    id: number;
+    name: string;
+    email: string;
+    role?: string;
+  } | null;
+  completedAt?: string | null;
+  completedById?: number | null;
+  completedByName?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmailDeliveryResult {
+  sent: boolean;
+  reason?: string;
+  messageId?: string;
+}
+
+export interface OwnerEmployeeSummary {
+  id: number;
+  uid: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  designation?: string | null;
+  phone?: string | null;
+  department?: string | null;
+  region?: string | null;
+  isActive: boolean;
+  hasPassword: boolean;
+  signInMethod: string;
+  lastLoginAt?: string | null;
+  activeSessionsCount: number;
+  assignedLeadsCount: number;
+  completedProjectsCount: number;
+  createdAt?: string | null;
+}
+

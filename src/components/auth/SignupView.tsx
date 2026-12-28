@@ -27,8 +27,13 @@ interface SignupViewProps {
 const DESIGNATION_OPTIONS = [
   {
     value: 'Sales Executive',
-    label: 'Sales Executive',
-    hint: 'Assigned standard CRM sales access',
+    label: 'Sales Executive (Employee)',
+    hint: 'Internal CRM leads, visits & quotations',
+  },
+  {
+    value: 'Company Employee',
+    label: 'Company Employee',
+    hint: 'Internal CRM leads & client project tracking',
   },
   {
     value: 'Field Sales Representative',
@@ -43,7 +48,7 @@ const DESIGNATION_OPTIONS = [
   {
     value: 'Builder / Client / Customer',
     label: 'Builder / Client / Customer',
-    hint: 'Limited client portal access',
+    hint: 'Isolated Client Portal & printable receipts',
   },
 ];
 

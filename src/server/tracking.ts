@@ -11,7 +11,7 @@ import {
   UserActivityLog,
   type IVisitorSession,
 } from '../db/schema.ts';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifyFirebaseIdToken } from '../lib/firebase-admin.ts';
 
 // Thresholds for automatic session expiration
 export const VISITOR_IDLE_EXPIRE_MS = 2 * 60 * 1000; // 2 minutes without heartbeat -> offline / expired
@@ -157,7 +157,7 @@ export async function resolveOptionalUserId(req: Request): Promise<number | null
       return null;
     }
 
-    const decoded = await adminAuth.verifyIdToken(token);
+    const decoded = await verifyFirebaseIdToken(token);
     if (!decoded?.uid) return null;
     const u = await User.findOne({ uid: decoded.uid })
       .select({ id: 1, isActive: 1, _id: 0 })

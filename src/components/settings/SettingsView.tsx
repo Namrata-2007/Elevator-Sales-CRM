@@ -439,27 +439,27 @@ export const SettingsView: React.FC = () => {
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-2 text-xs">
             <div className="flex items-center gap-2 font-bold text-slate-900 text-sm">
               <Database className="w-5 h-5 text-emerald-600" />
-              <span>PostgreSQL Relational Storage & Schema Health</span>
+              <span>MongoDB Atlas Storage & Schema Health</span>
             </div>
             <p className="text-slate-500 text-xs">
-              Operating on Google Cloud SQL (PostgreSQL) with Drizzle ORM, connection pool, and foreign key cascades.
+              Operating on MongoDB Atlas with Mongoose schemas, atomic counter sequences, and role-based access enforcement.
             </p>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 text-[11px]">
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
-                <span className="text-slate-400 block text-[10px] uppercase font-bold">Relational Tables</span>
-                <span className="text-slate-900 font-bold">18 Normalized Tables</span>
+                <span className="text-slate-400 block text-[10px] uppercase font-bold">Collections</span>
+                <span className="text-slate-900 font-bold">19 Mongoose Models</span>
               </div>
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
                 <span className="text-slate-400 block text-[10px] uppercase font-bold">Data Isolation</span>
-                <span className="text-slate-900 font-bold">Multi-role RBAC</span>
+                <span className="text-slate-900 font-bold">Owner / Employee / Client</span>
               </div>
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
                 <span className="text-slate-400 block text-[10px] uppercase font-bold">Sequence Engine</span>
                 <span className="text-slate-900 font-bold">Unique Formatted IDs</span>
               </div>
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
-                <span className="text-slate-400 block text-[10px] uppercase font-bold">Data Integrity</span>
-                <span className="text-emerald-700 font-bold">Foreign Keys & Cascades</span>
+                <span className="text-slate-400 block text-[10px] uppercase font-bold">Password Security</span>
+                <span className="text-emerald-700 font-bold">Salted Scrypt Hashing</span>
               </div>
             </div>
           </div>
@@ -607,7 +607,7 @@ export const SettingsView: React.FC = () => {
                 </div>
               </div>
               <span className="text-xs font-semibold bg-purple-50 text-purple-700 px-2.5 py-0.5 rounded-full border border-purple-200">
-                Live Cloud SQL Persistence
+                Live MongoDB Persistence
               </span>
             </div>
 

@@ -23,9 +23,11 @@ import {
   Activity,
   Globe,
   Loader2,
+  ShieldCheck,
+  FileText,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
-import { UserRole, FollowUp } from '../../types/crm.ts';
+import { UserRole, FollowUp, isOwnerRole, isClientRole, getRoleDisplayLabel } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
 import { api } from '../../lib/api.ts';
 
@@ -47,8 +49,13 @@ const ROLE_PERSONAS: Array<{
 }> = [
   {
     role: 'admin',
-    label: 'Super Admin / Owner',
-    subtitle: 'Full company authority & configuration',
+    label: 'Owner / Super Admin',
+    subtitle: 'Full company oversight & employee management',
+  },
+  {
+    role: 'owner',
+    label: 'Company Owner',
+    subtitle: 'Monitor employee pages, leads & accounts',
   },
   {
     role: 'manager',
@@ -81,9 +88,9 @@ const ROLE_PERSONAS: Array<{
     subtitle: 'Executive pipeline & audit analytics',
   },
   {
-    role: 'customer',
-    label: 'Builder / Customer Portal',
-    subtitle: 'Lift specifications & proposals',
+    role: 'employee',
+    label: 'Company Employee',
+    subtitle: 'Internal CRM leads & client project tracking',
   },
 ];
 
@@ -181,32 +188,36 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
 
   // Dynamic Navigation based on Role & Permissions
   const getNavItems = () => {
-    switch (userRole) {
-      case 'admin':
-        return [
-          { id: 'dashboard', label: 'Company Dashboard', icon: LayoutDashboard },
-          { id: 'leads', label: 'All Leads', icon: Users },
-          { id: 'visits', label: 'Site Visits', icon: CalendarCheck },
-          { id: 'enquiries', label: 'Technical Enquiries', icon: FileSpreadsheet },
-          { id: 'quotations', label: 'Commercial Bids', icon: FileCheck2 },
-          {
-            id: 'followups',
-            label: 'All Follow-ups',
-            icon: ClockAlert,
-            badge: urgentFollowUps.length > 0 ? urgentFollowUps.length : undefined,
-          },
-          { id: 'calls', label: 'Call Records', icon: PhoneCall },
-          { id: 'reports', label: 'Reports & Analytics', icon: BarChart3 },
-          { id: 'analytics', label: 'Visitor Analytics', icon: Globe },
-          { id: 'monitoring', label: 'Activity Monitoring', icon: Activity },
-          { id: 'audit', label: 'Audit Log Activity', icon: Shield },
-          { id: 'settings', label: 'Settings & RBAC Matrix', icon: Settings },
-        ];
+    if (isOwnerRole(userRole)) {
+      return [
+        { id: 'dashboard', label: 'Company Dashboard', icon: LayoutDashboard },
+        { id: 'owner-admin', label: 'Owner Admin Panel', icon: ShieldCheck },
+        { id: 'client-projects', label: 'Client Projects', icon: FileText },
+        { id: 'leads', label: 'All Leads', icon: Users },
+        { id: 'visits', label: 'Site Visits', icon: CalendarCheck },
+        { id: 'enquiries', label: 'Technical Enquiries', icon: FileSpreadsheet },
+        { id: 'quotations', label: 'Commercial Bids', icon: FileCheck2 },
+        {
+          id: 'followups',
+          label: 'All Follow-ups',
+          icon: ClockAlert,
+          badge: urgentFollowUps.length > 0 ? urgentFollowUps.length : undefined,
+        },
+        { id: 'calls', label: 'Call Records', icon: PhoneCall },
+        { id: 'reports', label: 'Reports & Analytics', icon: BarChart3 },
+        { id: 'analytics', label: 'Visitor Analytics', icon: Globe },
+        { id: 'monitoring', label: 'Activity Monitoring', icon: Activity },
+        { id: 'audit', label: 'Audit Log Activity', icon: Shield },
+        { id: 'settings', label: 'Settings & RBAC Matrix', icon: Settings },
+      ];
+    }
 
+    switch (userRole) {
       case 'manager':
         return [
           { id: 'dashboard', label: 'Team Dashboard', icon: LayoutDashboard },
           { id: 'leads', label: 'Team Leads & Assignment', icon: Users },
+          { id: 'client-projects', label: 'Client Projects', icon: FileText },
           { id: 'visits', label: 'Site Inspections', icon: CalendarCheck },
           { id: 'enquiries', label: 'Technical Enquiries', icon: FileSpreadsheet },
           { id: 'quotations', label: 'Quotation Approvals', icon: FileCheck2 },
@@ -220,16 +231,18 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           { id: 'reports', label: 'Sales Performance', icon: BarChart3 },
         ];
 
+      case 'employee':
       case 'executive':
         return [
           { id: 'dashboard', label: 'My Sales Dashboard', icon: LayoutDashboard },
-          { id: 'leads', label: 'My Assigned Leads', icon: Users },
-          { id: 'visits', label: 'My Site Visits', icon: CalendarCheck },
-          { id: 'enquiries', label: 'My Lift Enquiries', icon: FileSpreadsheet },
-          { id: 'quotations', label: 'My Quotations', icon: FileCheck2 },
+          { id: 'leads', label: 'Leads Management', icon: Users },
+          { id: 'client-projects', label: 'Client Projects', icon: FileText },
+          { id: 'visits', label: 'Site Visits', icon: CalendarCheck },
+          { id: 'enquiries', label: 'Lift Enquiries', icon: FileSpreadsheet },
+          { id: 'quotations', label: 'Quotations', icon: FileCheck2 },
           {
             id: 'followups',
-            label: 'My Follow-up Tasks',
+            label: 'Follow-up Tasks',
             icon: ClockAlert,
             badge: urgentFollowUps.length > 0 ? urgentFollowUps.length : undefined,
           },
@@ -251,6 +264,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
       case 'engineer':
         return [
           { id: 'dashboard', label: 'Engineering Dashboard', icon: LayoutDashboard },
+          { id: 'client-projects', label: 'Client Projects', icon: FileText },
           { id: 'enquiries', label: 'Technical Specs & Reviews', icon: FileSpreadsheet },
           { id: 'visits', label: 'Hoistway Measurements', icon: CalendarCheck },
         ];
@@ -258,6 +272,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
       case 'commercial':
         return [
           { id: 'dashboard', label: 'Commercial Dashboard', icon: LayoutDashboard },
+          { id: 'client-projects', label: 'Client Projects', icon: FileText },
           { id: 'quotations', label: 'Quotations & Bids', icon: FileCheck2 },
           { id: 'enquiries', label: 'Technical Enquiries', icon: FileSpreadsheet },
           { id: 'followups', label: 'Commercial Follow-ups', icon: ClockAlert },
@@ -266,6 +281,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
       case 'director':
         return [
           { id: 'dashboard', label: 'Executive Dashboard', icon: LayoutDashboard },
+          { id: 'client-projects', label: 'Client Projects', icon: FileText },
           { id: 'reports', label: 'Pipeline & Sales Analytics', icon: BarChart3 },
           { id: 'leads', label: 'Executive Lead Pipeline', icon: Users },
           { id: 'quotations', label: 'Commercial Bids Portfolio', icon: FileCheck2 },
@@ -273,27 +289,18 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           { id: 'audit', label: 'Enterprise Audit Trail', icon: Shield },
         ];
 
-      case 'customer':
-        return [
-          { id: 'dashboard', label: 'Builder Portal', icon: LayoutDashboard },
-          { id: 'enquiries', label: 'My Lift Specifications', icon: FileSpreadsheet },
-          { id: 'quotations', label: 'Commercial Proposals', icon: FileCheck2 },
-        ];
-
       default:
         return [
           { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
           { id: 'leads', label: 'Leads', icon: Users },
+          { id: 'client-projects', label: 'Client Projects', icon: FileText },
         ];
     }
   };
 
   const navItems = getNavItems();
 
-  const getRoleDisplayName = (r: UserRole) => {
-    const match = ROLE_PERSONAS.find((item) => item.role === r);
-    return match ? match.label : r;
-  };
+  const getRoleDisplayName = (r: UserRole) => getRoleDisplayLabel(r);
 
   return (
     <div className="flex h-screen bg-slate-50 overflow-hidden font-sans">
@@ -335,41 +342,68 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           </button>
         </div>
 
-        {/* Active Job Role & Persona Switcher */}
+        {/* Active Job Role (Role Switcher restricted to Owner / Admin only) */}
         <div ref={roleMenuRef} className="relative px-4 py-3.5 border-b border-slate-800 shrink-0">
           <div className="flex items-center justify-between gap-2 mb-1.5">
             <span className="text-[11px] font-medium text-slate-400 tracking-wide">
               Active Job Role
             </span>
+            {isOwnerRole(userRole) && (
+              <button
+                type="button"
+                onClick={() => setRoleMenuOpen((prev) => !prev)}
+                disabled={isSwitchingRole}
+                className="text-[11px] font-semibold text-blue-400 hover:text-blue-300 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {roleMenuOpen ? 'Close' : 'Switch role'}
+              </button>
+            )}
+          </div>
+
+          {isOwnerRole(userRole) ? (
             <button
               type="button"
               onClick={() => setRoleMenuOpen((prev) => !prev)}
               disabled={isSwitchingRole}
-              className="text-[11px] font-semibold text-blue-400 hover:text-blue-300 transition-colors cursor-pointer disabled:opacity-50"
+              aria-expanded={roleMenuOpen}
+              aria-haspopup="listbox"
+              className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-800 border text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                roleMenuOpen
+                  ? 'border-blue-500/80 ring-2 ring-blue-500/20'
+                  : 'border-slate-700/90 hover:border-slate-600'
+              }`}
             >
-              {roleMenuOpen ? 'Close' : 'Switch role'}
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-7 h-7 rounded-lg bg-blue-500/15 text-blue-400 flex items-center justify-center shrink-0">
+                  {isSwitchingRole ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <UserCheck className="w-4 h-4" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">
+                    {getRoleDisplayName(userRole)}
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                    {user?.department || 'Operations'}
+                    <span className="mx-1.5 text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    {user?.region || 'HQ'}
+                  </div>
+                </div>
+              </div>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                  roleMenuOpen ? 'rotate-180 text-blue-400' : ''
+                }`}
+              />
             </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setRoleMenuOpen((prev) => !prev)}
-            disabled={isSwitchingRole}
-            aria-expanded={roleMenuOpen}
-            aria-haspopup="listbox"
-            className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-800 border text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
-              roleMenuOpen
-                ? 'border-blue-500/80 ring-2 ring-blue-500/20'
-                : 'border-slate-700/90 hover:border-slate-600'
-            }`}
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
+          ) : (
+            <div className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700/80">
               <div className="w-7 h-7 rounded-lg bg-blue-500/15 text-blue-400 flex items-center justify-center shrink-0">
-                {isSwitchingRole ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <UserCheck className="w-4 h-4" />
-                )}
+                <UserCheck className="w-4 h-4" />
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-white truncate">
@@ -384,12 +418,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                 </div>
               </div>
             </div>
-            <ChevronDown
-              className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
-                roleMenuOpen ? 'rotate-180 text-blue-400' : ''
-              }`}
-            />
-          </button>
+          )}
 
           {roleSwitchError && (
             <p className="mt-1.5 text-[11px] text-rose-400 leading-snug">{roleSwitchError}</p>
@@ -549,7 +578,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
             </div>
 
             {/* Role-Specific Quick Action Button */}
-            {userRole !== 'director' && userRole !== 'customer' && (
+            {userRole !== 'director' && !isClientRole(userRole) && (
               <div ref={quickActionRef} className="relative">
                 <button
                   onClick={() => setQuickActionOpen((prev) => !prev)}
@@ -565,8 +594,9 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                     className="absolute right-0 mt-2 w-56 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-30"
                     onClick={() => setQuickActionOpen(false)}
                   >
-                    {(userRole === 'admin' ||
+                    {(isOwnerRole(userRole) ||
                       userRole === 'manager' ||
+                      userRole === 'employee' ||
                       userRole === 'executive' ||
                       userRole === 'telecaller') && (
                       <button
@@ -578,8 +608,9 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                       </button>
                     )}
 
-                    {(userRole === 'admin' ||
+                    {(isOwnerRole(userRole) ||
                       userRole === 'manager' ||
+                      userRole === 'employee' ||
                       userRole === 'executive' ||
                       userRole === 'engineer') && (
                       <button
@@ -591,8 +622,9 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                       </button>
                     )}
 
-                    {(userRole === 'admin' ||
+                    {(isOwnerRole(userRole) ||
                       userRole === 'manager' ||
+                      userRole === 'employee' ||
                       userRole === 'executive' ||
                       userRole === 'engineer') && (
                       <button
@@ -604,7 +636,10 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                       </button>
                     )}
 
-                    {(userRole === 'admin' || userRole === 'manager' || userRole === 'commercial') && (
+                    {(isOwnerRole(userRole) ||
+                      userRole === 'manager' ||
+                      userRole === 'employee' ||
+                      userRole === 'commercial') && (
                       <button
                         onClick={onOpenNewQuotation}
                         className="w-full px-4 py-2 text-left text-xs sm:text-sm text-slate-700 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2.5 cursor-pointer"
@@ -614,7 +649,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                       </button>
                     )}
 
-                    {(userRole === 'telecaller' || userRole === 'executive') && onOpenLogCall && (
+                    {(userRole === 'telecaller' || userRole === 'executive' || userRole === 'employee') && onOpenLogCall && (
                       <button
                         onClick={onOpenLogCall}
                         className="w-full px-4 py-2 text-left text-xs sm:text-sm text-slate-700 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2.5 cursor-pointer"

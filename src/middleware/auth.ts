@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifyFirebaseIdToken } from '../lib/firebase-admin.ts';
 import { getNextSequence } from '../db/index.ts';
 import {
   User,
@@ -9,7 +9,7 @@ import {
   UserActivityLog,
   SecurityEvent,
 } from '../db/schema.ts';
-import { UserRole } from '../types/crm.ts';
+import { UserRole, isOwnerRole, isClientRole } from '../types/crm.ts';
 
 export interface AuthUser {
   id: number;
@@ -43,8 +43,8 @@ export async function loadUserPermissions(
 
     const permsSet = new Set<string>(defaultPerms.map((p) => p.permission));
 
-    // Admin always gets all permissions by default
-    if (role === 'admin') {
+    // Owner & Admin always get all permissions by default
+    if (isOwnerRole(role)) {
       [
         'leads.view_all',
         'leads.create',
@@ -74,7 +74,30 @@ export async function loadUserPermissions(
         'audit.view',
         'activity.view',
         'activity.manage',
+        'client_projects.view',
+        'client_projects.manage',
+        'owner.dashboard',
       ].forEach((p) => permsSet.add(p));
+    } else if (role === 'employee' || role === 'executive') {
+      [
+        'leads.create',
+        'leads.update',
+        'visits.create',
+        'visits.update',
+        'enquiries.create',
+        'quotations.create',
+        'calls.view',
+        'calls.create',
+        'client_projects.view',
+        'client_projects.manage',
+      ].forEach((p) => permsSet.add(p));
+    } else if (role === 'manager' || role === 'engineer' || role === 'commercial' || role === 'director') {
+      permsSet.add('client_projects.view');
+      permsSet.add('client_projects.manage');
+    } else if (isClientRole(role)) {
+      // Clients are strictly isolated to the Client Portal
+      permsSet.clear();
+      permsSet.add('client_portal.access');
     }
 
     if (customPermissionsJson) {
@@ -272,7 +295,7 @@ export const requireAuth = async (
     // 2. Firebase Auth ID Token Verification
     if (!targetUser && !token.startsWith('sess_')) {
       try {
-        const decodedToken = await adminAuth.verifyIdToken(token);
+        const decodedToken = await verifyFirebaseIdToken(token);
         const { uid, email, name } = decodedToken;
         const safeEmail = (email || `${uid}@apexelevators.com`).trim().toLowerCase();
         const safeName = name || safeEmail.split('@')[0];
@@ -293,8 +316,9 @@ export const requireAuth = async (
               uid,
               email: safeEmail,
               name: safeName,
-              role: 'executive',
-              department: 'Field Sales',
+              role: 'client',
+              designation: 'Builder / Client / Customer',
+              department: 'Client Portal',
               isActive: true,
             });
             targetUser = created.toObject();
@@ -423,7 +447,7 @@ export const requirePermission = (permission: string) => {
       return res.status(401).json({ error: 'Unauthorized: Authentication required' });
     }
 
-    if (req.user.role === 'admin') {
+    if (isOwnerRole(req.user.role)) {
       return next();
     }
 
@@ -464,7 +488,7 @@ export const requireRole = (allowedRoles: UserRole[]) => {
       return res.status(401).json({ error: 'Unauthorized: Authentication required' });
     }
 
-    if (req.user.role === 'admin') {
+    if (isOwnerRole(req.user.role)) {
       return next();
     }
 
@@ -498,3 +522,36 @@ export const requireRole = (allowedRoles: UserRole[]) => {
     next();
   };
 };
+
+export const requireOwner = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+) => {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Unauthorized: Authentication required' });
+  }
+  if (!isOwnerRole(req.user.role)) {
+    return res.status(403).json({
+      error: 'Forbidden: Only the Company Owner / Administrator can access this resource.',
+    });
+  }
+  next();
+};
+
+export const requireStaff = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+) => {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Unauthorized: Authentication required' });
+  }
+  if (isClientRole(req.user.role)) {
+    return res.status(403).json({
+      error: 'Forbidden: Client accounts can only access the Client Portal.',
+    });
+  }
+  next();
+};
+

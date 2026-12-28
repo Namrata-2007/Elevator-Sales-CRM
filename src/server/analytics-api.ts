@@ -373,7 +373,7 @@ analyticsRouter.get('/tracking/my-activity', requireAuth, async (req: AuthReques
 analyticsRouter.get(
   '/analytics/overview',
   requireAuth,
-  requireRole(['admin']),
+  requireRole(['admin', 'owner']),
   async (req: AuthRequest, res: Response) => {
     try {
       await expireStaleSessions(true);
@@ -679,7 +679,7 @@ analyticsRouter.get(
 analyticsRouter.get(
   '/analytics/visitors',
   requireAuth,
-  requireRole(['admin']),
+  requireRole(['admin', 'owner']),
   async (req: AuthRequest, res: Response) => {
     try {
       await expireStaleSessions();
@@ -795,7 +795,7 @@ analyticsRouter.get(
 analyticsRouter.get(
   '/analytics/visitors/:visitorId',
   requireAuth,
-  requireRole(['admin']),
+  requireRole(['admin', 'owner']),
   async (req: AuthRequest, res: Response) => {
     try {
       await expireStaleSessions();
@@ -865,7 +865,7 @@ analyticsRouter.get(
 analyticsRouter.get(
   '/analytics/login-history',
   requireAuth,
-  requireRole(['admin']),
+  requireRole(['admin', 'owner']),
   async (req: AuthRequest, res: Response) => {
     try {
       await expireStaleSessions();
@@ -902,7 +902,7 @@ analyticsRouter.get(
 analyticsRouter.get(
   '/analytics/page-views',
   requireAuth,
-  requireRole(['admin']),
+  requireRole(['admin', 'owner']),
   async (req: AuthRequest, res: Response) => {
     try {
       const search = String(req.query.search || '').trim();
@@ -963,7 +963,7 @@ analyticsRouter.get(
 analyticsRouter.get(
   '/analytics/activities',
   requireAuth,
-  requireRole(['admin']),
+  requireRole(['admin', 'owner']),
   async (req: AuthRequest, res: Response) => {
     try {
       const search = String(req.query.search || '').trim();
@@ -1035,7 +1035,7 @@ analyticsRouter.get(
 analyticsRouter.get(
   '/analytics/export',
   requireAuth,
-  requireRole(['admin']),
+  requireRole(['admin', 'owner']),
   async (req: AuthRequest, res: Response) => {
     try {
       const type = String(req.query.type || 'visitors');

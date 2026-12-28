@@ -361,6 +361,44 @@ export interface ISecurityEvent {
   createdAt: Date;
 }
 
+export interface IClientProject {
+  id: number;
+  receiptId: string;
+  clientUserId?: number | null;
+  clientName: string;
+  companyName?: string | null;
+  clientEmail: string;
+  clientPhone: string;
+  projectName: string;
+  projectLocation: string;
+  buildingType: string;
+  numberOfFloors: number;
+  liftType: string;
+  liftQuantity: number;
+  ratedCapacity: string;
+  ratedSpeed?: string | null;
+  machineRoom?: string | null;
+  doorType?: string | null;
+  shaftDimensions?: string | null;
+  pitDepth?: string | null;
+  overheadClearance?: string | null;
+  interiorFinish?: string | null;
+  estimatedBudget?: number | null;
+  specialRequirements?: string | null;
+  status: 'Submitted' | 'In Progress' | 'Completed';
+  confirmationEmailSent: boolean;
+  confirmationEmailSentAt?: Date | null;
+  completionEmailSent: boolean;
+  completionEmailSentAt?: Date | null;
+  emailStatusNote?: string | null;
+  assignedEmployeeId?: number | null;
+  completedAt?: Date | null;
+  completedById?: number | null;
+  completedByName?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 // ==================== SCHEMAS ====================
 
 const counterSchema = new Schema<ICounter>(
@@ -824,6 +862,56 @@ const securityEventSchema = new Schema<ISecurityEvent>(
 );
 securityEventSchema.index({ createdAt: -1 });
 
+const clientProjectSchema = new Schema<IClientProject>(
+  {
+    id: { type: Number, required: true, unique: true, index: true },
+    receiptId: { type: String, required: true, unique: true, index: true },
+    clientUserId: { type: Number, default: null, index: true },
+    clientName: { type: String, required: true, trim: true },
+    companyName: { type: String, default: null },
+    clientEmail: { type: String, required: true, lowercase: true, trim: true, index: true },
+    clientPhone: { type: String, required: true, trim: true },
+    projectName: { type: String, required: true, trim: true },
+    projectLocation: { type: String, required: true, trim: true },
+    buildingType: { type: String, required: true, default: 'Residential' },
+    numberOfFloors: { type: Number, required: true, default: 4 },
+    liftType: { type: String, required: true, default: 'Passenger' },
+    liftQuantity: { type: Number, required: true, default: 1 },
+    ratedCapacity: { type: String, required: true, default: '8 Passengers / 544 kg' },
+    ratedSpeed: { type: String, default: '1.0 m/s' },
+    machineRoom: { type: String, default: 'Machine Room Less (MRL)' },
+    doorType: { type: String, default: 'Automatic Center Opening' },
+    shaftDimensions: { type: String, default: null },
+    pitDepth: { type: String, default: null },
+    overheadClearance: { type: String, default: null },
+    interiorFinish: { type: String, default: 'Hairline Stainless Steel (SS 304)' },
+    estimatedBudget: { type: Number, default: null },
+    specialRequirements: { type: String, default: null },
+    status: {
+      type: String,
+      enum: ['Submitted', 'In Progress', 'Completed'],
+      default: 'Submitted',
+      required: true,
+      index: true,
+    },
+    confirmationEmailSent: { type: Boolean, default: false, required: true },
+    confirmationEmailSentAt: { type: Date, default: null },
+    completionEmailSent: { type: Boolean, default: false, required: true },
+    completionEmailSentAt: { type: Date, default: null },
+    emailStatusNote: { type: String, default: null },
+    assignedEmployeeId: { type: Number, default: null, index: true },
+    completedAt: { type: Date, default: null },
+    completedById: { type: Number, default: null },
+    completedByName: { type: String, default: null },
+  },
+  {
+    ...baseSchemaOptions,
+    collection: 'client_projects',
+    timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' },
+  }
+);
+clientProjectSchema.index({ createdAt: -1 });
+
 // ==================== MODELS ====================
 
 const getModel = <T>(name: string, schema: Schema<T>): Model<T> =>
@@ -851,3 +939,4 @@ export const VisitorSession = getModel<IVisitorSession>('VisitorSession', visito
 export const PageVisitLog = getModel<IPageVisitLog>('PageVisitLog', pageVisitLogSchema);
 export const LoginHistory = getModel<ILoginHistory>('LoginHistory', loginHistorySchema);
 export const SecurityEvent = getModel<ISecurityEvent>('SecurityEvent', securityEventSchema);
+export const ClientProject = getModel<IClientProject>('ClientProject', clientProjectSchema);

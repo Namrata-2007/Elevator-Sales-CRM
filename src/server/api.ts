@@ -23,11 +23,14 @@ import {
   UserSession,
   UserActivityLog,
   SecurityEvent,
+  ClientProject,
 } from '../db/schema.ts';
 import {
   requireAuth,
   requirePermission,
   requireRole,
+  requireOwner,
+  requireStaff,
   logAuditEvent,
   logUserActivity,
   logSecurityEvent,
@@ -35,8 +38,13 @@ import {
   AuthRequest,
 } from '../middleware/auth.ts';
 import { verifyPassword, hashPassword, generateSessionId } from '../lib/auth-security.ts';
-import { UserRole } from '../types/crm.ts';
+import { UserRole, isOwnerRole, isClientRole } from '../types/crm.ts';
 import { analyticsRouter } from './analytics-api.ts';
+import {
+  isEmailConfigured,
+  sendProjectConfirmationEmail,
+  sendProjectCompletionEmail,
+} from './email.ts';
 import {
   expireStaleSessions,
   recordLoginHistory,
@@ -94,6 +102,8 @@ apiRouter.use((req: AuthRequest, res: Response, next) => {
       settings: { module: 'Settings', recordType: 'Settings' },
       permissions: { module: 'Settings', recordType: 'Permissions' },
       reports: { module: 'Reports', recordType: 'Report' },
+      'client-projects': { module: 'Client Projects', recordType: 'ClientProject' },
+      owner: { module: 'Owner Admin', recordType: 'Employee' },
     };
 
     const meta = moduleMap[resource];
@@ -240,12 +250,13 @@ apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) =
 
 const PUBLIC_SIGNUP_DESIGNATIONS: Record<
   string,
-  { role: 'executive' | 'customer'; department: string }
+  { role: 'employee' | 'client'; department: string }
 > = {
-  'Sales Executive': { role: 'executive', department: 'Field Sales' },
-  'Field Sales Representative': { role: 'executive', department: 'Field Sales' },
-  'Business Development Executive': { role: 'executive', department: 'Business Development' },
-  'Builder / Client / Customer': { role: 'customer', department: 'Client Portal' },
+  'Sales Executive': { role: 'employee', department: 'Field Sales' },
+  'Field Sales Representative': { role: 'employee', department: 'Field Sales' },
+  'Business Development Executive': { role: 'employee', department: 'Business Development' },
+  'Company Employee': { role: 'employee', department: 'Operations' },
+  'Builder / Client / Customer': { role: 'client', department: 'Client Portal' },
 };
 
 const registerSchema = z
@@ -285,13 +296,16 @@ const registerSchema = z
   });
 
 const VALID_ROLES: UserRole[] = [
+  'owner',
   'admin',
   'manager',
+  'employee',
   'executive',
   'telecaller',
   'engineer',
   'commercial',
   'director',
+  'client',
   'customer',
 ];
 
@@ -424,7 +438,7 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
       user: { ...sanitizeUser(created), permissions },
       sessionId,
       token: sessionId,
-      redirectTab: 'dashboard',
+      redirectTab: isClientRole(created.role) ? 'client-portal' : 'dashboard',
       session: cleanDoc(createdSessionDoc),
       message: 'Account created successfully! Welcome to Elevator Sales CRM.',
     });
@@ -616,7 +630,7 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
       user: { ...sanitizeUser(targetUser), permissions },
       sessionId,
       token: sessionId,
-      redirectTab: 'dashboard',
+      redirectTab: isClientRole(targetUser.role) ? 'client-portal' : 'dashboard',
       session: cleanDoc(createdSessionDoc),
     });
   } catch (error: any) {
@@ -674,7 +688,7 @@ apiRouter.post('/auth/sync-google', requireAuth, async (req: AuthRequest, res: R
       user: req.user,
       token: req.sessionId || '',
       sessionId: req.sessionId || '',
-      redirectTab: 'dashboard',
+      redirectTab: isClientRole(req.user.role) ? 'client-portal' : 'dashboard',
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Failed to sync authenticated user' });
@@ -686,6 +700,19 @@ apiRouter.post('/auth/switch-role', requireAuth, async (req: AuthRequest, res: R
   try {
     if (!req.user) {
       return res.status(401).json({ error: 'Authentication required to switch roles.' });
+    }
+
+    // Security safeguard: Only Owners / Admins can preview employee role personas
+    if (!isOwnerRole(req.user.role)) {
+      await logSecurityEvent({
+        eventType: 'UNAUTHORIZED_ACCESS',
+        email: req.user.email,
+        userId: req.user.id,
+        details: `Blocked role switch attempt by non-owner '${req.user.role}' to '${String(req.body?.role || '')}'`,
+      });
+      return res.status(403).json({
+        error: 'Forbidden: Only Company Owners / Administrators can switch workspace role views.',
+      });
     }
 
     const requestedRole = String(req.body?.role || '').trim() as UserRole;
@@ -795,7 +822,7 @@ apiRouter.post('/auth/switch-role', requireAuth, async (req: AuthRequest, res: R
       user: { ...sanitizeUser(targetUser), permissions },
       sessionId,
       token: sessionId,
-      redirectTab: 'dashboard',
+      redirectTab: isClientRole(targetUser.role) ? 'client-portal' : 'dashboard',
     });
   } catch (error: any) {
     console.error('Switch role error:', error);
@@ -1085,8 +1112,8 @@ apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
   }
 });
 
-// List users
-apiRouter.get('/users', requireAuth, async (_req: AuthRequest, res: Response) => {
+// List users (internal staff & owner only)
+apiRouter.get('/users', requireAuth, requireStaff, async (_req: AuthRequest, res: Response) => {
   try {
     const allUsers = await User.find({})
       .select({
@@ -1339,7 +1366,7 @@ apiRouter.patch(
 // ROLE-AWARE DASHBOARDS
 // ----------------------------------------------------
 
-apiRouter.get('/dashboard/metrics', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/dashboard/metrics', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const today = new Date().toISOString().split('T')[0];
     const todayStart = new Date(`${today}T00:00:00.000Z`);
@@ -1540,7 +1567,7 @@ apiRouter.get('/dashboard/metrics', requireAuth, async (req: AuthRequest, res: R
 // LEADS MODULE (WITH STRICT SCOPING)
 // ----------------------------------------------------
 
-apiRouter.get('/leads', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/leads', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const { search, status, source, location, assignedTo, startDate, endDate, sort, order } =
       req.query;
@@ -1549,16 +1576,11 @@ apiRouter.get('/leads', requireAuth, async (req: AuthRequest, res: Response) => 
 
     const andConditions: Record<string, any>[] = [];
 
-    if (userRole === 'executive') {
+    if (userRole === 'executive' || userRole === 'employee') {
       andConditions.push({ $or: [{ assignedUserId: userId }, { createdById: userId }] });
     } else if (userRole === 'manager') {
       const subordinateIds = await getSubordinateUserIds(userId);
       andConditions.push({ assignedUserId: { $in: subordinateIds } });
-    } else if (userRole === 'customer') {
-      const nameRegex = new RegExp(escapeRegex(req.user?.name || ''), 'i');
-      andConditions.push({
-        $or: [{ customerName: nameRegex }, { email: (req.user?.email || '').toLowerCase() }],
-      });
     }
 
     if (search) {
@@ -1626,7 +1648,7 @@ apiRouter.get('/leads', requireAuth, async (req: AuthRequest, res: Response) => 
 });
 
 // Check duplicate phone (MUST be declared before /leads/:id)
-apiRouter.get('/leads/check-duplicate', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/leads/check-duplicate', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const { mobile } = req.query;
     if (!mobile) return res.json({ duplicate: false });
@@ -1641,7 +1663,7 @@ apiRouter.get('/leads/check-duplicate', requireAuth, async (req: AuthRequest, re
 });
 
 // Get single lead with IDOR ownership validation
-apiRouter.get('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/leads/:id', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const leadId = parseNumericId(req.params.id);
     if (!leadId) return res.status(400).json({ error: 'Invalid lead ID' });
@@ -2059,7 +2081,7 @@ apiRouter.post(
 // SITE VISITS MODULE
 // ----------------------------------------------------
 
-apiRouter.get('/site-visits', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/site-visits', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const { status, date, assignedTo } = req.query;
     const userRole = req.user?.role;
@@ -2221,7 +2243,7 @@ apiRouter.delete(
 // ELEVATOR ENQUIRY MANAGEMENT (ROLE SCOPED & REVIEW)
 // ----------------------------------------------------
 
-apiRouter.get('/enquiries', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/enquiries', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const { search, status, liftType } = req.query;
     const userRole = req.user?.role;
@@ -2506,7 +2528,7 @@ apiRouter.delete(
 // QUOTATIONS MODULE (WITH APPROVAL WORKFLOW & STRICT ACCESS)
 // ----------------------------------------------------
 
-apiRouter.get('/quotations', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/quotations', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const { status, assignedTo, search, startDate, endDate } = req.query;
     const userRole = req.user?.role;
@@ -2519,15 +2541,11 @@ apiRouter.get('/quotations', requireAuth, async (req: AuthRequest, res: Response
     }
 
     const andConditions: Record<string, any>[] = [];
-    if (userRole === 'executive') {
+    if (userRole === 'executive' || userRole === 'employee') {
       andConditions.push({ assignedUserId: userId });
     } else if (userRole === 'manager') {
       const subordinateIds = await getSubordinateUserIds(userId);
       andConditions.push({ assignedUserId: { $in: subordinateIds } });
-    } else if (userRole === 'customer') {
-      andConditions.push({
-        customerName: new RegExp(escapeRegex(req.user?.name || ''), 'i'),
-      });
     }
 
     if (status && status !== 'all') andConditions.push({ status: String(status) });
@@ -2826,7 +2844,7 @@ apiRouter.delete(
 // FOLLOW-UPS MODULE
 // ----------------------------------------------------
 
-apiRouter.get('/follow-ups', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/follow-ups', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const today = new Date().toISOString().split('T')[0];
     const userRole = req.user?.role;
@@ -2866,7 +2884,7 @@ apiRouter.get('/follow-ups', requireAuth, async (req: AuthRequest, res: Response
   }
 });
 
-apiRouter.post('/follow-ups', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.post('/follow-ups', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const body = req.body;
     if (!body.customerName || !body.dueDate || !body.followUpNotes) {
@@ -2900,7 +2918,7 @@ apiRouter.post('/follow-ups', requireAuth, async (req: AuthRequest, res: Respons
   }
 });
 
-apiRouter.patch('/follow-ups/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.patch('/follow-ups/:id', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const fId = parseNumericId(req.params.id);
     if (!fId) return res.status(400).json({ error: 'Invalid follow-up ID' });
@@ -2951,7 +2969,7 @@ apiRouter.patch('/follow-ups/:id', requireAuth, async (req: AuthRequest, res: Re
   }
 });
 
-apiRouter.delete('/follow-ups/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.delete('/follow-ups/:id', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const fId = parseNumericId(req.params.id);
     if (!fId) return res.status(400).json({ error: 'Invalid follow-up ID' });
@@ -2984,10 +3002,10 @@ apiRouter.get(
 // REPORTS MODULE & CSV EXPORT
 // ----------------------------------------------------
 
-apiRouter.get('/reports', requireAuth, async (req: AuthRequest, res: Response) => {
+apiRouter.get('/reports', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const userRole = req.user?.role;
-    if (userRole === 'telecaller' || userRole === 'customer') {
+    if (userRole === 'telecaller' || isClientRole(userRole)) {
       return res
         .status(403)
         .json({ error: 'Access Denied: You do not have report viewing privileges' });
@@ -3205,7 +3223,7 @@ apiRouter.get(
 // SETTINGS
 // ----------------------------------------------------
 
-apiRouter.get('/settings', requireAuth, async (_req: AuthRequest, res: Response) => {
+apiRouter.get('/settings', requireAuth, requireStaff, async (_req: AuthRequest, res: Response) => {
   try {
     const doc = await CompanySettings.findOne({}).lean();
     if (doc) {
@@ -3564,3 +3582,551 @@ apiRouter.get(
     }
   }
 );
+
+// ----------------------------------------------------
+// PUBLIC COMPANY BRANDING (SAFE FOR CLIENT PORTAL & RECEIPTS)
+// ----------------------------------------------------
+
+async function getCompanyHeaderForEmail() {
+  const doc = await CompanySettings.findOne({}).lean();
+  return {
+    companyName: doc?.companyName || 'Apex Elevators & Escalators Ltd.',
+    tagline: doc?.tagline || 'Elevating Safety, Engineering & Performance',
+    address: doc?.address || 'Plot 42, Metro Industrial Estate, Phase II, Bengaluru',
+    email: doc?.contactEmail || 'sales@apexelevators.com',
+    phone: doc?.contactPhone || '+91 98201 55678',
+    taxId: doc?.taxId || 'GSTIN: 29AABCA1234F1Z9',
+    currency: doc?.currency || 'INR',
+  };
+}
+
+apiRouter.get('/public/company', async (_req: Request, res: Response) => {
+  try {
+    const info = await getCompanyHeaderForEmail();
+    res.json({
+      companyName: info.companyName,
+      tagline: info.tagline,
+      address: info.address,
+      contactEmail: info.email,
+      contactPhone: info.phone,
+      taxId: info.taxId,
+      currency: info.currency,
+      emailConfigured: isEmailConfigured(),
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to load company info' });
+  }
+});
+
+// ----------------------------------------------------
+// CLIENT PORTAL & PROJECT RECEIPTS WORKFLOW
+// ----------------------------------------------------
+
+const clientProjectInputSchema = z.object({
+  clientName: z.string().trim().min(2, 'Client name is required').max(120),
+  companyName: z.string().trim().max(160).optional().nullable(),
+  clientEmail: z.string().trim().toLowerCase().email('Valid email address is required').max(160),
+  clientPhone: z
+    .string()
+    .trim()
+    .refine((val) => {
+      const digits = val.replace(/\D/g, '');
+      return digits.length >= 7 && digits.length <= 15;
+    }, 'Valid phone number (7 to 15 digits) is required'),
+  projectName: z.string().trim().min(2, 'Project name is required').max(160),
+  projectLocation: z.string().trim().min(2, 'Project location is required').max(220),
+  buildingType: z.string().trim().min(2).max(80).default('Residential'),
+  numberOfFloors: z.coerce.number().int().min(1).max(200).default(4),
+  liftType: z.string().trim().min(2).max(80).default('Passenger'),
+  liftQuantity: z.coerce.number().int().min(1).max(100).default(1),
+  ratedCapacity: z.string().trim().min(2).max(80).default('8 Passengers / 544 kg'),
+  ratedSpeed: z.string().trim().max(60).optional().nullable(),
+  machineRoom: z.string().trim().max(100).optional().nullable(),
+  doorType: z.string().trim().max(120).optional().nullable(),
+  shaftDimensions: z.string().trim().max(120).optional().nullable(),
+  pitDepth: z.string().trim().max(60).optional().nullable(),
+  overheadClearance: z.string().trim().max(60).optional().nullable(),
+  interiorFinish: z.string().trim().max(160).optional().nullable(),
+  estimatedBudget: z.preprocess(
+    (v) => (v === '' || v === null || v === undefined ? null : Number(v)),
+    z.number().nonnegative().nullable().optional()
+  ),
+  specialRequirements: z.string().trim().max(1000).optional().nullable(),
+});
+
+// List client projects (Clients strictly see only their own submissions; Staff & Owner see all)
+apiRouter.get('/client-projects', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = req.user!;
+    const { status, search } = req.query;
+    const andConditions: Record<string, any>[] = [];
+
+    if (isClientRole(user.role)) {
+      andConditions.push({
+        $or: [
+          { clientUserId: user.id },
+          { clientEmail: user.email.toLowerCase() },
+        ],
+      });
+    }
+
+    if (status && status !== 'all') {
+      andConditions.push({ status: String(status) });
+    }
+
+    if (search && String(search).trim()) {
+      const regex = new RegExp(escapeRegex(String(search).trim()), 'i');
+      andConditions.push({
+        $or: [
+          { receiptId: regex },
+          { projectName: regex },
+          { clientName: regex },
+          { clientEmail: regex },
+          { projectLocation: regex },
+        ],
+      });
+    }
+
+    const filter = andConditions.length > 0 ? { $and: andConditions } : {};
+    const docs = await ClientProject.find(filter).sort({ createdAt: -1 }).lean();
+    const userMap = await getUserSummaryMap(docs.map((p) => p.assignedEmployeeId));
+
+    res.json(
+      docs.map((p) => {
+        const emp = p.assignedEmployeeId ? userMap.get(p.assignedEmployeeId) : undefined;
+        return {
+          ...cleanDoc(p),
+          assignedEmployee: emp
+            ? { id: emp.id, name: emp.name, email: emp.email, role: emp.role }
+            : null,
+        };
+      })
+    );
+  } catch (error: any) {
+    console.error('Fetch client projects error:', error);
+    res.status(500).json({ error: 'Failed to load client projects' });
+  }
+});
+
+// Get single client project / receipt (with ownership validation for clients)
+apiRouter.get('/client-projects/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const projectId = parseNumericId(req.params.id);
+    if (!projectId) return res.status(400).json({ error: 'Invalid project ID' });
+
+    const doc = await ClientProject.findOne({ id: projectId }).lean();
+    if (!doc) return res.status(404).json({ error: 'Client project not found' });
+
+    if (
+      isClientRole(req.user!.role) &&
+      doc.clientUserId !== req.user!.id &&
+      doc.clientEmail.toLowerCase() !== req.user!.email.toLowerCase()
+    ) {
+      return res.status(403).json({ error: 'Forbidden: You can only view your own project receipts.' });
+    }
+
+    res.json(cleanDoc(doc));
+  } catch {
+    res.status(500).json({ error: 'Failed to load project receipt' });
+  }
+});
+
+// Submit a new elevator project requirement (generates receipt & sends confirmation email)
+apiRouter.post('/client-projects', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = req.user!;
+    const parsed = clientProjectInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      return res.status(400).json({
+        error: firstIssue?.message || 'Please check all required project details.',
+      });
+    }
+
+    const data = parsed.data;
+    // For client accounts, bind clientEmail to their authenticated email for receipt ownership & completion emails
+    const effectiveEmail = isClientRole(user.role)
+      ? user.email.toLowerCase()
+      : data.clientEmail.toLowerCase();
+
+    const id = await getNextSequence('client_projects');
+    const receiptId = await generateCode('REC', 'client_projects');
+
+    const createdDoc = await ClientProject.create({
+      id,
+      receiptId,
+      clientUserId: isClientRole(user.role) ? user.id : null,
+      clientName: data.clientName,
+      companyName: data.companyName || null,
+      clientEmail: effectiveEmail,
+      clientPhone: data.clientPhone,
+      projectName: data.projectName,
+      projectLocation: data.projectLocation,
+      buildingType: data.buildingType,
+      numberOfFloors: data.numberOfFloors,
+      liftType: data.liftType,
+      liftQuantity: data.liftQuantity,
+      ratedCapacity: data.ratedCapacity,
+      ratedSpeed: data.ratedSpeed || '1.0 m/s',
+      machineRoom: data.machineRoom || 'Machine Room Less (MRL)',
+      doorType: data.doorType || 'Automatic Center Opening',
+      shaftDimensions: data.shaftDimensions || null,
+      pitDepth: data.pitDepth || null,
+      overheadClearance: data.overheadClearance || null,
+      interiorFinish: data.interiorFinish || 'Hairline Stainless Steel (SS 304)',
+      estimatedBudget: data.estimatedBudget ?? null,
+      specialRequirements: data.specialRequirements || null,
+      status: 'Submitted',
+      confirmationEmailSent: false,
+      completionEmailSent: false,
+      assignedEmployeeId: isClientRole(user.role) ? null : user.id,
+    });
+
+    const company = await getCompanyHeaderForEmail();
+    const emailResult = await sendProjectConfirmationEmail(
+      {
+        receiptId,
+        clientName: createdDoc.clientName,
+        companyName: createdDoc.companyName || undefined,
+        clientEmail: createdDoc.clientEmail,
+        clientPhone: createdDoc.clientPhone,
+        projectName: createdDoc.projectName,
+        projectLocation: createdDoc.projectLocation,
+        buildingType: createdDoc.buildingType,
+        numberOfFloors: createdDoc.numberOfFloors,
+        liftType: createdDoc.liftType,
+        liftQuantity: createdDoc.liftQuantity,
+        ratedCapacity: createdDoc.ratedCapacity,
+        ratedSpeed: createdDoc.ratedSpeed || undefined,
+        machineRoom: createdDoc.machineRoom || undefined,
+        doorType: createdDoc.doorType || undefined,
+        interiorFinish: createdDoc.interiorFinish || undefined,
+        estimatedBudget: createdDoc.estimatedBudget ?? undefined,
+        specialRequirements: createdDoc.specialRequirements || undefined,
+        status: createdDoc.status,
+        submittedAt: createdDoc.createdAt,
+      },
+      company
+    );
+
+    const updated = await ClientProject.findOneAndUpdate(
+      { id },
+      {
+        $set: {
+          confirmationEmailSent: emailResult.sent,
+          confirmationEmailSentAt: emailResult.sent ? new Date() : null,
+          emailStatusNote: emailResult.sent
+            ? `Confirmation email sent to ${createdDoc.clientEmail}`
+            : `Confirmation email not sent: ${emailResult.reason || 'SMTP unavailable'}`,
+        },
+      },
+      { new: true }
+    ).lean();
+
+    await logAuditEvent({
+      userId: user.id,
+      userName: user.name,
+      userRole: user.role,
+      action: 'CREATE_CLIENT_PROJECT',
+      entityType: 'CLIENT_PROJECT',
+      entityId: receiptId,
+      details: `Submitted requirement ${receiptId} for ${data.projectName} (${effectiveEmail}). Confirmation email sent: ${emailResult.sent}`,
+    });
+
+    res.status(201).json({
+      project: cleanDoc(updated),
+      emailResult,
+    });
+  } catch (error: any) {
+    console.error('Create client project error:', error);
+    res.status(500).json({ error: error.message || 'Failed to submit project requirements' });
+  }
+});
+
+// Update client project status / assignment (staff & owner only)
+apiRouter.patch(
+  '/client-projects/:id',
+  requireAuth,
+  requireStaff,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const projectId = parseNumericId(req.params.id);
+      if (!projectId) return res.status(400).json({ error: 'Invalid project ID' });
+
+      const { status, assignedEmployeeId, specialRequirements } = req.body || {};
+      const allowedStatuses = ['Submitted', 'In Progress', 'Completed'];
+      const updateFields: Record<string, any> = { updatedAt: new Date() };
+
+      if (status !== undefined) {
+        if (!allowedStatuses.includes(String(status))) {
+          return res.status(400).json({ error: 'Invalid project status' });
+        }
+        updateFields.status = String(status);
+      }
+      if (assignedEmployeeId !== undefined) {
+        updateFields.assignedEmployeeId = parseOptionalInt(assignedEmployeeId);
+      }
+      if (specialRequirements !== undefined) {
+        updateFields.specialRequirements = String(specialRequirements).trim() || null;
+      }
+
+      const updated = await ClientProject.findOneAndUpdate(
+        { id: projectId },
+        { $set: updateFields },
+        { new: true }
+      ).lean();
+
+      if (!updated) return res.status(404).json({ error: 'Client project not found' });
+
+      res.json(cleanDoc(updated));
+    } catch {
+      res.status(500).json({ error: 'Failed to update client project' });
+    }
+  }
+);
+
+// Mark Project as Done / Completed and send automated completion email (staff & owner only)
+apiRouter.post(
+  '/client-projects/:id/complete',
+  requireAuth,
+  requireStaff,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const projectId = parseNumericId(req.params.id);
+      if (!projectId) return res.status(400).json({ error: 'Invalid project ID' });
+
+      const existing = await ClientProject.findOne({ id: projectId }).lean();
+      if (!existing) return res.status(404).json({ error: 'Client project not found' });
+
+      const now = new Date();
+      const updatedBeforeEmail = await ClientProject.findOneAndUpdate(
+        { id: projectId },
+        {
+          $set: {
+            status: 'Completed',
+            completedAt: existing.completedAt || now,
+            completedById: req.user!.id,
+            completedByName: req.user!.name,
+            updatedAt: now,
+          },
+        },
+        { new: true }
+      ).lean();
+
+      const company = await getCompanyHeaderForEmail();
+      const emailResult = await sendProjectCompletionEmail(
+        {
+          receiptId: updatedBeforeEmail!.receiptId,
+          clientName: updatedBeforeEmail!.clientName,
+          companyName: updatedBeforeEmail!.companyName || undefined,
+          clientEmail: updatedBeforeEmail!.clientEmail,
+          clientPhone: updatedBeforeEmail!.clientPhone,
+          projectName: updatedBeforeEmail!.projectName,
+          projectLocation: updatedBeforeEmail!.projectLocation,
+          buildingType: updatedBeforeEmail!.buildingType,
+          numberOfFloors: updatedBeforeEmail!.numberOfFloors,
+          liftType: updatedBeforeEmail!.liftType,
+          liftQuantity: updatedBeforeEmail!.liftQuantity,
+          ratedCapacity: updatedBeforeEmail!.ratedCapacity,
+          ratedSpeed: updatedBeforeEmail!.ratedSpeed || undefined,
+          machineRoom: updatedBeforeEmail!.machineRoom || undefined,
+          doorType: updatedBeforeEmail!.doorType || undefined,
+          interiorFinish: updatedBeforeEmail!.interiorFinish || undefined,
+          estimatedBudget: updatedBeforeEmail!.estimatedBudget ?? undefined,
+          specialRequirements: updatedBeforeEmail!.specialRequirements || undefined,
+          status: 'Completed',
+          submittedAt: updatedBeforeEmail!.createdAt,
+          completedAt: updatedBeforeEmail!.completedAt,
+          completedByName: updatedBeforeEmail!.completedByName,
+        },
+        company
+      );
+
+      const finalDoc = await ClientProject.findOneAndUpdate(
+        { id: projectId },
+        {
+          $set: {
+            completionEmailSent: emailResult.sent,
+            completionEmailSentAt: emailResult.sent ? new Date() : null,
+            emailStatusNote: emailResult.sent
+              ? `Completion email sent to ${updatedBeforeEmail!.clientEmail}`
+              : `Project marked completed. Email not sent: ${emailResult.reason || 'SMTP unavailable'}`,
+          },
+        },
+        { new: true }
+      ).lean();
+
+      await logAuditEvent({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        userRole: req.user!.role,
+        action: 'COMPLETE_CLIENT_PROJECT',
+        entityType: 'CLIENT_PROJECT',
+        entityId: finalDoc!.receiptId,
+        details: `Marked project ${finalDoc!.receiptId} (${finalDoc!.projectName}) as Completed. Completion email sent: ${emailResult.sent}`,
+      });
+
+      res.json({
+        project: cleanDoc(finalDoc),
+        emailResult,
+      });
+    } catch (error: any) {
+      console.error('Complete client project error:', error);
+      res.status(500).json({ error: error.message || 'Failed to mark project as completed' });
+    }
+  }
+);
+
+// Delete client project (owner only)
+apiRouter.delete(
+  '/client-projects/:id',
+  requireAuth,
+  requireOwner,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const projectId = parseNumericId(req.params.id);
+      if (!projectId) return res.status(400).json({ error: 'Invalid project ID' });
+      const deleted = await ClientProject.findOneAndDelete({ id: projectId }).lean();
+      if (!deleted) return res.status(404).json({ error: 'Client project not found' });
+      res.json({ success: true, message: 'Client project deleted' });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete client project' });
+    }
+  }
+);
+
+// ----------------------------------------------------
+// OWNER ADMIN PANEL (EMPLOYEE ACCOUNT & WORKFLOW MONITORING)
+// ----------------------------------------------------
+
+// List all company accounts with safe credential metadata (never exposes password hashes or plaintext passwords)
+apiRouter.get(
+  '/owner/employees',
+  requireAuth,
+  requireOwner,
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const users = await User.find({}).sort({ id: 1 }).lean();
+      const [sessionsAgg, activeSessionsAgg, leadsAgg, completedProjectsAgg] = await Promise.all([
+        UserSession.aggregate([
+          { $group: { _id: '$userId', lastLoginAt: { $max: '$loginAt' } } },
+        ]),
+        UserSession.aggregate([
+          { $match: { sessionStatus: 'Active' } },
+          { $group: { _id: '$userId', count: { $sum: 1 } } },
+        ]),
+        Lead.aggregate([
+          { $match: { assignedUserId: { $ne: null } } },
+          { $group: { _id: '$assignedUserId', count: { $sum: 1 } } },
+        ]),
+        ClientProject.aggregate([
+          { $match: { status: 'Completed', completedById: { $ne: null } } },
+          { $group: { _id: '$completedById', count: { $sum: 1 } } },
+        ]),
+      ]);
+
+      const lastLoginMap = new Map<number, Date>(sessionsAgg.map((r) => [r._id, r.lastLoginAt]));
+      const activeSessMap = new Map<number, number>(activeSessionsAgg.map((r) => [r._id, r.count]));
+      const leadsMap = new Map<number, number>(leadsAgg.map((r) => [r._id, r.count]));
+      const completedMap = new Map<number, number>(completedProjectsAgg.map((r) => [r._id, r.count]));
+
+      const employees = users.map((u) => {
+        const hasPassword = Boolean(u.passwordHash);
+        const isGoogleOnly = !hasPassword && !String(u.uid || '').startsWith('usr-');
+        return {
+          id: u.id,
+          uid: u.uid,
+          name: u.name,
+          email: u.email,
+          role: u.role,
+          designation: u.designation || null,
+          phone: u.phone || null,
+          department: u.department || 'Sales',
+          region: u.region || 'Bengaluru HQ',
+          isActive: u.isActive,
+          hasPassword,
+          signInMethod: hasPassword
+            ? isGoogleOnly
+              ? 'Password + Google'
+              : 'Password / SSO'
+            : 'Google SSO',
+          lastLoginAt: lastLoginMap.get(u.id)?.toISOString?.() || null,
+          activeSessionsCount: activeSessMap.get(u.id) || 0,
+          assignedLeadsCount: leadsMap.get(u.id) || 0,
+          completedProjectsCount: completedMap.get(u.id) || 0,
+          createdAt: u.createdAt?.toISOString?.() || null,
+        };
+      });
+
+      res.json(employees);
+    } catch (error: any) {
+      console.error('Owner employees error:', error);
+      res.status(500).json({ error: 'Failed to load company employee accounts' });
+    }
+  }
+);
+
+// Owner securely sets or resets an employee's password (stored only as a salted scrypt hash)
+apiRouter.post(
+  '/owner/employees/:id/reset-password',
+  requireAuth,
+  requireOwner,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const targetUserId = parseNumericId(req.params.id);
+      if (!targetUserId) return res.status(400).json({ error: 'Invalid user ID' });
+
+      const newPassword = String(req.body?.newPassword || '');
+      if (newPassword.length < 8) {
+        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      }
+      if (!/[A-Z]/.test(newPassword) || !/[a-z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+        return res.status(400).json({
+          error: 'Password must contain at least one uppercase letter, one lowercase letter, and one number.',
+        });
+      }
+
+      const target = await User.findOne({ id: targetUserId }).lean();
+      if (!target) return res.status(404).json({ error: 'User account not found' });
+
+      const passwordHash = hashPassword(newPassword);
+      await User.updateOne(
+        { id: targetUserId },
+        {
+          $set: {
+            passwordHash,
+            failedLoginAttempts: 0,
+            lockoutUntil: null,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      await logSecurityEvent({
+        eventType: 'ADMIN_PASSWORD_RESET',
+        email: target.email,
+        userId: target.id,
+        details: `Owner ${req.user!.name} updated password hash for ${target.email}`,
+      });
+
+      await logAuditEvent({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        userRole: req.user!.role,
+        action: 'OWNER_RESET_PASSWORD',
+        entityType: 'USER',
+        entityId: String(target.id),
+        details: `Updated login password for account ${target.email}`,
+      });
+
+      res.json({
+        success: true,
+        message: `Password updated securely for ${target.name} (${target.email}).`,
+      });
+    } catch (error: any) {
+      console.error('Owner reset password error:', error);
+      res.status(500).json({ error: 'Failed to update employee password' });
+    }
+  }
+);
+

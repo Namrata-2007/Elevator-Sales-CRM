@@ -11,6 +11,8 @@ import { auth, googleAuthProvider } from '../lib/firebase.ts';
 import { sendTrackingHeartbeat } from '../lib/visitorTracker.ts';
 import {
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signInWithEmailAndPassword,
   signOut as fbSignOut,
   onAuthStateChanged,
@@ -50,7 +52,7 @@ export function formatAuthError(err: any): string {
       friendly = 'Sign-in popup was blocked by the browser. Please allow popups for this site and try again.';
       break;
     case 'auth/unauthorized-domain':
-      friendly = `This preview domain (${window.location.hostname}) is not authorized in Firebase Console > Authentication > Settings > Authorized domains. Please use Email & Password sign-in or add the domain.`;
+      friendly = `This domain (${window.location.hostname}) is not authorized in Firebase Console > Authentication > Settings > Authorized domains. Please add ${window.location.hostname} there or sign in with Email & Password.`;
       break;
     case 'auth/network-request-failed':
       friendly = 'Network error while contacting the authentication service. Please check your connection.';
@@ -210,6 +212,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
     );
+
+    getRedirectResult(auth)
+      .then(async (redirectResult) => {
+        if (!redirectResult?.user) return;
+        const idToken = await redirectResult.user.getIdToken();
+        persistAuthSession(idToken, '', true);
+        const res = await api.syncGoogle();
+        const finalSessionId = res.sessionId || '';
+        const finalToken = res.token || idToken;
+        persistAuthSession(finalToken, finalSessionId, true);
+        if (isMountedRef.current) {
+          setToken(finalToken);
+          setSessionId(finalSessionId);
+          setUser(res.user);
+          setAuthError(null);
+        }
+      })
+      .catch((err) => {
+        if (err?.code && err.code !== 'auth/null-user') {
+          console.warn('Google redirect sign-in notice:', err.message || err);
+        }
+      });
 
     return () => {
       unsubscribe();
@@ -469,6 +493,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       sendTrackingHeartbeat().catch(() => {});
     } catch (error: any) {
+      if (error?.code === 'auth/popup-blocked') {
+        try {
+          await signInWithRedirect(auth, googleAuthProvider);
+          return;
+        } catch (redirectErr) {
+          error = redirectErr;
+        }
+      }
       const formatted = formatAuthError(error);
       console.error('Google sign-in error:', error);
       clearAuthSession();
