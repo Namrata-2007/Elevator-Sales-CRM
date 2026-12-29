@@ -147,7 +147,7 @@ export const SignupView: React.FC<SignupViewProps> = ({ onBackToLogin }) => {
         rememberMe,
       });
       setCreatedSuccess(res.message || 'Account created successfully! Entering your workspace...');
-      showToast('Account created successfully! Welcome to Elevator Sales CRM.', 'success');
+      showToast('Account created successfully! Welcome to Skyward Elevators CRM.', 'success');
     } catch (err: any) {
       const msg = err?.message || 'Unable to create your account. Please try again.';
       setFormError(msg);
@@ -185,7 +185,7 @@ export const SignupView: React.FC<SignupViewProps> = ({ onBackToLogin }) => {
               Create Your CRM Account
             </h1>
             <p className="text-xs text-slate-500 mt-1">
-              Apex Elevators &amp; Escalators Enterprise Portal
+              Skyward Elevators Enterprise Portal · Pune, Maharashtra
             </p>
           </div>
 

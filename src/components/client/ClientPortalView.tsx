@@ -170,7 +170,7 @@ export const ClientPortalView: React.FC = () => {
             </div>
             <div className="min-w-0">
               <div className="text-sm font-bold truncate">
-                {company?.companyName || 'Apex Elevators & Escalators Ltd.'}
+                {company?.companyName || 'Skyward Elevators Pvt. Ltd.'}
               </div>
               <div className="text-[11px] text-slate-400">Client Portal & Project Receipts</div>
             </div>

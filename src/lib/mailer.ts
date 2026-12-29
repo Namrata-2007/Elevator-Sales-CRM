@@ -324,12 +324,12 @@ export async function getSmtpStatusAsync(): Promise<SmtpStatus> {
 }
 
 export function getFromAddress(
-  companyName = 'Apex Elevators & Escalators Ltd.',
+  companyName = 'Skyward Elevators Pvt. Ltd.',
   cfg?: { from?: string; user?: string }
 ): string {
   const from = cfg?.from || getEnvTrimmed('SMTP_FROM');
   if (from) return from;
-  const safeName = companyName.replace(/[\r\n"]/g, '').trim() || 'Elevator Sales CRM';
+  const safeName = companyName.replace(/[\r\n"]/g, '').trim() || 'Skyward Elevators CRM';
   const sender = cfg?.user || getEnvTrimmed('SMTP_USER') || 'no-reply@example.com';
   return `"${safeName}" <${sender}>`;
 }
@@ -436,11 +436,11 @@ function wrapEmailLayout(params: {
           ${params.bodyHtml}
           ${
             safeUrl
-              ? `<p style="margin:20px 0 0;font-size:13px;color:#475569;">Open Elevator Sales CRM: <a href="${escapeHtml(safeUrl)}" style="color:#2563eb;text-decoration:none;font-weight:600;">${escapeHtml(safeUrl)}</a></p>`
+              ? `<p style="margin:20px 0 0;font-size:13px;color:#475569;">Open Skyward Elevators CRM: <a href="${escapeHtml(safeUrl)}" style="color:#2563eb;text-decoration:none;font-weight:600;">${escapeHtml(safeUrl)}</a></p>`
               : ''
           }
           <div style="margin-top:24px;padding-top:16px;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;">
-            <strong style="color:#0f172a;">${escapeHtml(params.companyName)}</strong> — Elevator Sales &amp; Service CRM
+            <strong style="color:#0f172a;">${escapeHtml(params.companyName)}</strong> — Pune, Maharashtra · support@skywardelevators.in
           </div>
         </div>
       </div>
@@ -532,8 +532,8 @@ export async function sendWelcomeEmail(params: {
   designation?: string | null;
   companyName?: string;
 }): Promise<MailResult> {
-  const companyName = params.companyName || 'Apex Elevators & Escalators Ltd.';
-  const subject = `Welcome to ${companyName} — Elevator Sales CRM`;
+  const companyName = params.companyName || 'Skyward Elevators Pvt. Ltd.';
+  const subject = `Welcome to ${companyName} — Skyward Elevators CRM`;
   const roleLabel = params.designation || params.role;
 
   const html = wrapEmailLayout({
@@ -541,7 +541,7 @@ export async function sendWelcomeEmail(params: {
     title: `Welcome, ${params.name}`,
     companyName,
     bodyHtml: `
-      <p style="margin:0 0 12px;">Your Elevator Sales CRM account is ready to use.</p>
+      <p style="margin:0 0 12px;">Your Skyward Elevators CRM account is ready to use.</p>
       ${buildInfoTable([
         ['Account Email', params.to],
         ['Assigned Role', roleLabel],
@@ -556,7 +556,7 @@ export async function sendWelcomeEmail(params: {
   const text = [
     `Welcome, ${params.name}!`,
     '',
-    `Your account on ${companyName} (Elevator Sales CRM) has been created.`,
+    `Your account on ${companyName} (Skyward Elevators CRM) has been created.`,
     `Email: ${params.to}`,
     `Role: ${roleLabel}`,
   ].join('\n');
@@ -571,7 +571,7 @@ export async function sendPasswordResetEmail(params: {
   expiresMinutes?: number;
   companyName?: string;
 }): Promise<MailResult> {
-  const companyName = params.companyName || 'Apex Elevators & Escalators Ltd.';
+  const companyName = params.companyName || 'Skyward Elevators Pvt. Ltd.';
   const expires = params.expiresMinutes ?? 10;
   const greetingName = params.name?.trim() || 'there';
   const subject = `Password Reset Verification Code — ${companyName}`;
@@ -582,7 +582,7 @@ export async function sendPasswordResetEmail(params: {
     companyName,
     bodyHtml: `
       <p style="margin:0 0 12px;">Hi ${escapeHtml(greetingName)},</p>
-      <p style="margin:0 0 16px;">Use the verification code below to reset your Elevator Sales CRM password. This code expires in <strong>${escapeHtml(expires)} minutes</strong>.</p>
+      <p style="margin:0 0 16px;">Use the verification code below to reset your Skyward Elevators CRM password. This code expires in <strong>${escapeHtml(expires)} minutes</strong>.</p>
       <div style="margin:18px 0;padding:16px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;text-align:center;">
         <span style="font-family:monospace;font-size:28px;font-weight:700;letter-spacing:0.25em;color:#1d4ed8;">${escapeHtml(params.code)}</span>
       </div>
@@ -617,7 +617,7 @@ export async function sendLeadAssignedEmail(params: {
   assignedByName?: string;
   companyName?: string;
 }): Promise<MailResult> {
-  const companyName = params.companyName || 'Apex Elevators & Escalators Ltd.';
+  const companyName = params.companyName || 'Skyward Elevators Pvt. Ltd.';
   const subject = `New Lead Assigned: ${params.leadNumber} — ${params.projectName}`;
 
   const html = wrapEmailLayout({
@@ -665,7 +665,7 @@ export async function sendQuotationNotificationEmail(params: {
   actionLabel?: string;
   companyName?: string;
 }): Promise<MailResult> {
-  const companyName = params.companyName || 'Apex Elevators & Escalators Ltd.';
+  const companyName = params.companyName || 'Skyward Elevators Pvt. Ltd.';
   const currency = params.currency || 'INR';
   const formattedAmount = `${currency} ${Number(params.amount || 0).toLocaleString('en-IN')}`;
   const label = params.actionLabel || 'Quotation Update';
@@ -715,7 +715,7 @@ export async function sendAmcRenewalReminderEmail(params: {
   previousAmcCode?: string | null;
   companyName?: string;
 }): Promise<MailResult> {
-  const companyName = params.companyName || 'Apex Elevators & Escalators Ltd.';
+  const companyName = params.companyName || 'Skyward Elevators Pvt. Ltd.';
   const isRenewed = Boolean(params.isRenewed);
   const subject = isRenewed
     ? `AMC Renewed: ${params.amcCode} — ${params.buildingName}`
@@ -776,7 +776,7 @@ export async function sendTestSmtpEmail(params: {
   requestedByName?: string;
   companyName?: string;
 }): Promise<MailResult> {
-  const companyName = params.companyName || 'Apex Elevators & Escalators Ltd.';
+  const companyName = params.companyName || 'Skyward Elevators Pvt. Ltd.';
   const status = await getSmtpStatusAsync();
   const timestamp = new Date().toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
   const subject = `SMTP Test Email — ${companyName} CRM`;
@@ -788,7 +788,7 @@ export async function sendTestSmtpEmail(params: {
     eyebrowColor: '#a7f3d0',
     companyName,
     bodyHtml: `
-      <p style="margin:0 0 12px;">Your Elevator Sales CRM SMTP email service is working properly.</p>
+      <p style="margin:0 0 12px;">Your Skyward Elevators CRM SMTP email service is working properly.</p>
       ${buildInfoTable([
         ['Triggered By', params.requestedByName || 'Administrator'],
         ['Recipient', params.to],

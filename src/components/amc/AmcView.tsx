@@ -966,7 +966,7 @@ export const AmcView: React.FC<AmcViewProps> = ({
                     value={form.clientName}
                     onChange={(e) => setForm({ ...form, clientName: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl"
-                    placeholder="e.g., Horizon Realty Pvt Ltd"
+                    placeholder="e.g., Sahyadri Realty Pvt. Ltd."
                   />
                 </div>
                 <div>
@@ -976,7 +976,7 @@ export const AmcView: React.FC<AmcViewProps> = ({
                     value={form.buildingName}
                     onChange={(e) => setForm({ ...form, buildingName: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl"
-                    placeholder="e.g., Skyview Heights Tower A"
+                    placeholder="e.g., Baner Crest Tower A"
                   />
                 </div>
                 <div className="sm:col-span-2">
@@ -986,7 +986,7 @@ export const AmcView: React.FC<AmcViewProps> = ({
                     value={form.siteAddress}
                     onChange={(e) => setForm({ ...form, siteAddress: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl"
-                    placeholder="Full installation address"
+                    placeholder="e.g., Baner Road, Baner, Pune - 411045, Maharashtra"
                   />
                 </div>
                 <div>

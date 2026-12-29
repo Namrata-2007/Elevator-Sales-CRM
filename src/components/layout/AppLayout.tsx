@@ -333,7 +333,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
             </div>
             <div className="min-w-0">
               <div className="text-white font-bold tracking-tight text-sm truncate">
-                APEX ELEVATORS
+                SKYWARD ELEVATORS
               </div>
               <div className="text-[11px] text-slate-400 font-medium truncate">
                 Sales & Operations CRM
@@ -397,7 +397,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                     <span className="mx-1.5 text-slate-600" aria-hidden="true">
                       ·
                     </span>
-                    {user?.region || 'HQ'}
+                    {user?.region || 'Pune HQ'}
                   </div>
                 </div>
               </div>
@@ -421,7 +421,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                   <span className="mx-1.5 text-slate-600" aria-hidden="true">
                     ·
                   </span>
-                  {user?.region || 'HQ'}
+                  {user?.region || 'Pune HQ'}
                 </div>
               </div>
             </div>

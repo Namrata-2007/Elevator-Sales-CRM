@@ -16,7 +16,7 @@ interface CrmChatbotWidgetProps {
 }
 
 const SUGGESTED_QUESTIONS = [
-  'What features does Elevator Sales CRM have?',
+  'What features does Skyward Elevators CRM have?',
   'How do I create a lead & quotation?',
   'What are the different user roles?',
   'How do I schedule a site visit?',
@@ -26,7 +26,7 @@ const WELCOME_MESSAGE: ChatMessage = {
   id: 'welcome',
   role: 'assistant',
   content:
-    "Hi! I'm your **Elevator CRM Assistant**. Ask me anything about features, user roles, or step-by-step workflows — from capturing leads to generating quotations and exports.",
+    "Hi! I'm your **Skyward CRM Assistant**. Ask me anything about features, user roles, or step-by-step workflows — from capturing leads to generating quotations and exports.",
   timestamp: new Date(),
 };
 
@@ -258,7 +258,7 @@ export const CrmChatbotWidget: React.FC<CrmChatbotWidgetProps> = ({
       {isOpen && (
         <div
           role="dialog"
-          aria-label="Elevator CRM Assistant"
+          aria-label="Skyward CRM Assistant"
           className="mb-3 w-80 sm:w-96 h-[500px] max-h-[calc(100vh-7rem)] rounded-2xl bg-white border border-slate-200 shadow-2xl shadow-slate-900/20 flex flex-col overflow-hidden origin-bottom-right transition-all duration-200 ease-out pointer-events-auto"
         >
         {/* Header */}
@@ -269,7 +269,7 @@ export const CrmChatbotWidget: React.FC<CrmChatbotWidgetProps> = ({
             </div>
             <div className="min-w-0">
               <div className="text-sm font-semibold tracking-tight truncate">
-                Elevator CRM Assistant
+                Skyward CRM Assistant
               </div>
               <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
@@ -383,7 +383,7 @@ export const CrmChatbotWidget: React.FC<CrmChatbotWidgetProps> = ({
             placeholder="Ask about CRM features or workflows..."
             maxLength={2000}
             disabled={isSending}
-            aria-label="Message Elevator CRM Assistant"
+            aria-label="Message Skyward CRM Assistant"
             className="flex-1 text-sm bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:opacity-60"
           />
           <button

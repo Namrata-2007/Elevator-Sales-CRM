@@ -60,12 +60,12 @@ export const ProjectReceipt: React.FC<ProjectReceiptProps> = ({
       .then((res) => setCompany(res))
       .catch(() => {
         setCompany({
-          companyName: 'Apex Elevators & Escalators Ltd.',
+          companyName: 'Skyward Elevators Pvt. Ltd.',
           tagline: 'Elevating Safety, Engineering & Performance',
-          address: 'Plot 42, Metro Industrial Estate, Phase II, Bengaluru',
-          contactEmail: 'sales@apexelevators.com',
-          contactPhone: '+91 98201 55678',
-          taxId: 'GSTIN: 29AABCA1234F1Z9',
+          address: 'Unit 402, Skyward Commercial Hub, Baner Road, Baner, Pune - 411045, Maharashtra',
+          contactEmail: 'sales@skywardelevators.in',
+          contactPhone: '+91 20 6720 4500',
+          taxId: 'GSTIN: 27AABCS1234F1Z5',
           currency: 'INR',
         });
       });
@@ -123,7 +123,7 @@ export const ProjectReceipt: React.FC<ProjectReceiptProps> = ({
               </div>
               <div>
                 <h1 className="text-xl font-bold tracking-tight text-slate-900">
-                  {company?.companyName || 'Apex Elevators & Escalators Ltd.'}
+                  {company?.companyName || 'Skyward Elevators Pvt. Ltd.'}
                 </h1>
                 {company?.tagline && (
                   <p className="text-xs text-slate-500">{company.tagline}</p>
@@ -151,7 +151,12 @@ export const ProjectReceipt: React.FC<ProjectReceiptProps> = ({
                   </span>
                 )}
               </div>
-              {company?.taxId && <p className="text-slate-500">{company.taxId}</p>}
+              {company?.taxId && (
+                <p className="text-slate-500 font-mono">
+                  {company.taxId}
+                  {company.taxId.includes('27') ? ' (State Code: 27 — Maharashtra)' : ''}
+                </p>
+              )}
             </div>
           </div>
 
@@ -347,7 +352,7 @@ export const ProjectReceipt: React.FC<ProjectReceiptProps> = ({
           <div className="sm:text-right">
             <div className="h-8 border-b border-slate-300 w-44 sm:ml-auto mb-1" />
             <div className="font-semibold text-slate-700">Authorized Representative</div>
-            <div>{company?.companyName || 'Apex Elevators & Escalators Ltd.'}</div>
+            <div>{company?.companyName || 'Skyward Elevators Pvt. Ltd.'}</div>
           </div>
         </div>
       </div>

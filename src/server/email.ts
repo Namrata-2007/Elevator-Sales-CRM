@@ -149,7 +149,7 @@ export async function sendProjectConfirmationEmail(
   project: ProjectEmailPayload,
   company: CompanyEmailHeader
 ): Promise<EmailDeliveryResult> {
-  const companyName = company.companyName || 'Apex Vertical Systems Pvt. Ltd.';
+  const companyName = company.companyName || 'Skyward Elevators Pvt. Ltd.';
   const subject = `Project Requirement Received — Receipt ${project.receiptId} | ${companyName}`;
 
   if (!isValidEmail(project.clientEmail)) {
@@ -239,7 +239,7 @@ export async function sendProjectCompletionEmail(
   project: ProjectEmailPayload,
   company: CompanyEmailHeader
 ): Promise<EmailDeliveryResult> {
-  const companyName = company.companyName || 'Apex Vertical Systems Pvt. Ltd.';
+  const companyName = company.companyName || 'Skyward Elevators Pvt. Ltd.';
   const subject = `Project Completed — Receipt ${project.receiptId} | ${companyName}`;
 
   if (!isValidEmail(project.clientEmail)) {

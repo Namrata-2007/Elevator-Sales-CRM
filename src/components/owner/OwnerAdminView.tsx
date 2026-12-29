@@ -52,7 +52,7 @@ export const OwnerAdminView: React.FC<OwnerAdminViewProps> = ({ onNavigate }) =>
     password: '',
     role: 'employee' as UserRole,
     department: 'Sales',
-    region: 'Bengaluru HQ',
+    region: 'Pune HQ',
   });
   const [creating, setCreating] = useState(false);
 
@@ -109,7 +109,7 @@ export const OwnerAdminView: React.FC<OwnerAdminViewProps> = ({ onNavigate }) =>
         password: '',
         role: 'employee',
         department: 'Sales',
-        region: 'Bengaluru HQ',
+        region: 'Pune HQ',
       });
       setBanner({ type: 'success', message: 'Employee account created successfully.' });
       await loadAccounts();

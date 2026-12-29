@@ -77,12 +77,12 @@ export const SettingsView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'profile' | 'users' | 'rbac'>('profile');
 
   const [company, setCompany] = useState<CompanySettings>({
-    companyName: 'Apex Elevators & Escalators Ltd.',
+    companyName: 'Skyward Elevators Pvt. Ltd.',
     tagline: 'Elevating Safety, Engineering & Performance',
-    address: 'Plot 42, Metro Industrial Estate, Phase II, Bengaluru',
-    contactEmail: 'sales@apexelevators.com',
-    contactPhone: '+91 98201 55678',
-    taxId: 'GSTIN: 29AABCA1234F1Z9',
+    address: 'Unit 402, Skyward Commercial Hub, Baner Road, Baner, Pune - 411045, Maharashtra',
+    contactEmail: 'sales@skywardelevators.in',
+    contactPhone: '+91 20 6720 4500',
+    taxId: 'GSTIN: 27AABCS1234F1Z5',
     currency: 'INR',
     customerPortalEnabled: true,
   });
@@ -130,7 +130,7 @@ export const SettingsView: React.FC = () => {
     role: 'executive' as UserRole,
     phone: '',
     department: 'Sales',
-    region: 'Bengaluru HQ',
+    region: 'Pune HQ',
     reportingManagerId: '',
   });
 
@@ -264,7 +264,7 @@ export const SettingsView: React.FC = () => {
         role: 'executive',
         phone: '',
         department: 'Sales',
-        region: 'Bengaluru HQ',
+        region: 'Pune HQ',
         reportingManagerId: '',
       });
       loadAll();
@@ -492,12 +492,15 @@ export const SettingsView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">GSTIN / Tax ID</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    GSTIN / Tax ID <span className="font-normal text-slate-400">(Maharashtra: 27)</span>
+                  </label>
                   <input
                     type="text"
                     disabled={!canManageCompany}
                     value={company.taxId || ''}
                     onChange={(e) => setCompany({ ...company, taxId: e.target.value })}
+                    placeholder="GSTIN: 27AABCS1234F1Z5"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl disabled:bg-slate-100"
                   />
                 </div>
@@ -694,7 +697,7 @@ export const SettingsView: React.FC = () => {
                       type="text"
                       value={smtpForm.from}
                       onChange={(e) => setSmtpForm({ ...smtpForm, from: e.target.value })}
-                      placeholder="Apex Elevators CRM <your-email@gmail.com>"
+                      placeholder="Skyward Elevators CRM <sales@skywardelevators.in>"
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:border-blue-500"
                     />
                   </div>
@@ -872,7 +875,7 @@ export const SettingsView: React.FC = () => {
                         </td>
                         <td className="py-3 px-4">
                           <div className="text-slate-700 font-medium">{u.department || 'Sales'}</div>
-                          <div className="text-slate-400 text-[11px]">{u.region || 'Bengaluru HQ'}</div>
+                          <div className="text-slate-400 text-[11px]">{u.region || 'Pune HQ'}</div>
                         </td>
                         <td className="py-3 px-4">
                           <span
@@ -1089,7 +1092,7 @@ export const SettingsView: React.FC = () => {
                     required
                     value={newUserData.email}
                     onChange={(e) => setNewUserData({ ...newUserData, email: e.target.value })}
-                    placeholder="e.g. anand@apexelevators.com"
+                    placeholder="e.g. anand@skywardelevators.in"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                   />
                 </div>
@@ -1158,7 +1161,7 @@ export const SettingsView: React.FC = () => {
                   type="text"
                   value={newUserData.region}
                   onChange={(e) => setNewUserData({ ...newUserData, region: e.target.value })}
-                  placeholder="e.g. Bengaluru HQ, Mumbai Branch, Delhi NCR"
+                  placeholder="e.g. Pune HQ, Pune West (Baner/Hinjewadi), Pune East (Kharadi/Viman Nagar), PCMC"
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                 />
               </div>

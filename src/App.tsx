@@ -105,7 +105,7 @@ const MainApp: React.FC = () => {
           <div className="w-12 h-12 rounded-2xl bg-blue-600 flex items-center justify-center animate-pulse">
             <RefreshCw className="w-6 h-6 animate-spin text-white" />
           </div>
-          <div className="text-sm font-semibold tracking-wide">Elevator Sales CRM</div>
+          <div className="text-sm font-semibold tracking-wide">Skyward Elevators CRM</div>
           <div className="text-xs text-slate-400">Connecting to MongoDB Atlas...</div>
         </div>
       </div>

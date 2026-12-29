@@ -363,7 +363,7 @@ export const requireAuth = async (
       try {
         const decodedToken = await verifyFirebaseIdToken(token);
         const { uid, email, name } = decodedToken;
-        const safeEmail = (email || `${uid}@apexelevators.com`).trim().toLowerCase();
+        const safeEmail = (email || `${uid}@skywardelevators.in`).trim().toLowerCase();
         const safeName = name || safeEmail.split('@')[0];
 
         targetUser = await User.findOne({ uid }).select('-passwordHash').lean();

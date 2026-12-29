@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { Counter } from './schema.ts';
+import { Counter, CompanySettings, User } from './schema.ts';
 
 export type DatabaseStatus =
   | 'connected'
@@ -18,6 +18,7 @@ declare global {
   var _mongooseLastErrorKind: DatabaseStatus | undefined;
   var _mongooseLastErrorLogged: string | undefined;
   var _mongooseHasPlaceholderPassword: boolean | undefined;
+  var _skywardBrandMigrated: boolean | undefined;
 }
 
 const MIN_RECONNECT_DELAY_MS = 15_000;
@@ -297,6 +298,12 @@ export async function connectDatabase(): Promise<typeof mongoose> {
         global._mongooseLastErrorLogged = undefined;
         global._mongooseHasPlaceholderPassword = false;
         console.log('Connected to MongoDB Atlas');
+        if (!global._skywardBrandMigrated) {
+          global._skywardBrandMigrated = true;
+          migrateLegacyBrandDefaults().catch((err) => {
+            console.warn('Legacy brand migration warning:', err?.message || err);
+          });
+        }
         return conn;
       })
       .catch((err) => {
@@ -318,6 +325,46 @@ export async function disconnectDatabase(): Promise<void> {
   }
   global._mongooseConn = undefined;
   global._mongoosePromise = undefined;
+}
+
+/**
+ * Safely migrates exact untouched legacy Apex / Bengaluru placeholder defaults
+ * to Skyward Elevators / Pune, Maharashtra without overwriting custom records.
+ */
+async function migrateLegacyBrandDefaults(): Promise<void> {
+  const settings = await CompanySettings.findOne({});
+  if (settings) {
+    let changed = false;
+    if (
+      settings.companyName === 'Apex Elevators & Escalators Ltd.' ||
+      settings.companyName === 'Apex Vertical Systems Pvt. Ltd.'
+    ) {
+      settings.companyName = 'Skyward Elevators Pvt. Ltd.';
+      changed = true;
+    }
+    if (settings.address === 'Plot 42, Metro Industrial Estate, Phase II, Bengaluru') {
+      settings.address =
+        'Unit 402, Skyward Commercial Hub, Baner Road, Baner, Pune - 411045, Maharashtra';
+      changed = true;
+    }
+    if (settings.contactEmail === 'sales@apexelevators.com') {
+      settings.contactEmail = 'sales@skywardelevators.in';
+      changed = true;
+    }
+    if (settings.contactPhone === '+91 98201 55678') {
+      settings.contactPhone = '+91 20 6720 4500';
+      changed = true;
+    }
+    if (settings.taxId === 'GSTIN: 29AABCA1234F1Z9') {
+      settings.taxId = 'GSTIN: 27AABCS1234F1Z5';
+      changed = true;
+    }
+    if (changed) {
+      await settings.save();
+    }
+  }
+
+  await User.updateMany({ region: 'Bengaluru HQ' }, { $set: { region: 'Pune HQ' } });
 }
 
 /**

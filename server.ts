@@ -154,7 +154,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Elevator Sales CRM server running on http://0.0.0.0:${PORT}`);
+    console.log(`Skyward Elevators CRM server running on http://0.0.0.0:${PORT}`);
   });
 }
 

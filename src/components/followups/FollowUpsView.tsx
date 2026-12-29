@@ -521,7 +521,7 @@ export const FollowUpsView: React.FC = () => {
                     type="text"
                     value={formData.projectName}
                     onChange={(e) => setFormData({ ...formData, projectName: e.target.value })}
-                    placeholder="e.g. Skyview Heights"
+                    placeholder="e.g. Kharadi Tech Plaza"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                   />
                 </div>

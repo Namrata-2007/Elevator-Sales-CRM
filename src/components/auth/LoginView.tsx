@@ -18,13 +18,13 @@ import { useToast } from '../../context/ToastContext.tsx';
 import { api } from '../../lib/api.ts';
 
 const REGISTERED_ACCOUNTS = [
-  { role: 'Super Admin', email: 'admin@apexelevators.com' },
-  { role: 'Sales Manager', email: 'manager@apexelevators.com' },
-  { role: 'Sales Executive', email: 'vikram@apexelevators.com' },
-  { role: 'Telecaller', email: 'neha@apexelevators.com' },
-  { role: 'Technical Engineer', email: 'karthik@apexelevators.com' },
-  { role: 'Commercial Bids', email: 'meera@apexelevators.com' },
-  { role: 'Managing Director', email: 'sanjay.director@apexelevators.com' },
+  { role: 'Super Admin', email: 'admin@skywardelevators.in' },
+  { role: 'Sales Manager', email: 'manager@skywardelevators.in' },
+  { role: 'Sales Executive', email: 'vikram@skywardelevators.in' },
+  { role: 'Telecaller', email: 'neha@skywardelevators.in' },
+  { role: 'Technical Engineer', email: 'karthik@skywardelevators.in' },
+  { role: 'Commercial Bids', email: 'meera@skywardelevators.in' },
+  { role: 'Managing Director', email: 'sanjay.director@skywardelevators.in' },
 ];
 
 interface LoginViewProps {
@@ -206,10 +206,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onOpenSignup, initialEmail
               <Building2 className="w-6 h-6" />
             </div>
             <h1 className="text-xl font-bold text-slate-900 tracking-tight">
-              Elevator Sales CRM
+              Skyward Elevators CRM
             </h1>
             <p className="text-xs text-slate-500 mt-1">
-              Apex Elevators &amp; Escalators Enterprise Portal
+              Skyward Elevators Enterprise Portal · Pune, Maharashtra
             </p>
           </div>
 
@@ -295,7 +295,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onOpenSignup, initialEmail
                       if (localError) setLocalError(null);
                       if (authError) clearAuthError();
                     }}
-                    placeholder="name@apexelevators.com"
+                    placeholder="name@skywardelevators.in"
                     className="w-full pl-9 pr-3 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 text-xs sm:text-sm text-slate-900 bg-white disabled:bg-slate-50"
                   />
                 </div>
@@ -421,7 +421,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onOpenSignup, initialEmail
             {onOpenSignup && (
               <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-100 flex items-center justify-between gap-3">
                 <div className="text-xs text-slate-700">
-                  <span className="font-semibold text-slate-900 block">New to Elevator Sales CRM?</span>
+                  <span className="font-semibold text-slate-900 block">New to Skyward Elevators CRM?</span>
                   <span className="text-[11px] text-slate-600">Register a standard team or client account.</span>
                 </div>
                 <button
@@ -523,7 +523,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onOpenSignup, initialEmail
                     required
                     value={forgotEmail}
                     onChange={(e) => setForgotEmail(e.target.value)}
-                    placeholder="admin@apexelevators.com"
+                    placeholder="admin@skywardelevators.in"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                 </div>

@@ -378,9 +378,9 @@ function extractTrailingNumber(code: string | null | undefined, prefix: string):
 async function getCompanyDisplayName(): Promise<string> {
   try {
     const s = await CompanySettings.findOne({}).select({ companyName: 1, _id: 0 }).lean();
-    return s?.companyName || 'Apex Elevators & Escalators Ltd.';
+    return s?.companyName || 'Skyward Elevators Pvt. Ltd.';
   } catch {
-    return 'Apex Elevators & Escalators Ltd.';
+    return 'Skyward Elevators Pvt. Ltd.';
   }
 }
 
@@ -540,7 +540,7 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
     req.headers['x-forwarded-for']?.toString().split(',')[0] ||
     req.socket.remoteAddress ||
     '127.0.0.1';
-  const ua = (req.headers['user-agent'] as string) || 'ElevatorCRM Client';
+  const ua = (req.headers['user-agent'] as string) || 'SkywardCRM Client';
 
   try {
     const parsed = registerSchema.safeParse(req.body);
@@ -594,7 +594,7 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
       designation: finalDesignation,
       phone: phone.trim(),
       department: assignedDepartment,
-      region: 'Bengaluru HQ',
+      region: 'Pune HQ',
       isActive: true,
       failedLoginAttempts: 0,
     });
@@ -680,7 +680,7 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
       token: sessionId,
       redirectTab: isClientRole(created.role) ? 'client-portal' : 'dashboard',
       session: cleanDoc(createdSessionDoc),
-      message: 'Account created successfully! Welcome to Elevator Sales CRM.',
+      message: 'Account created successfully! Welcome to Skyward Elevators CRM.',
     });
   } catch (error: any) {
     if (isDuplicateKeyError(error)) {
@@ -700,7 +700,7 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
     req.headers['x-forwarded-for']?.toString().split(',')[0] ||
     req.socket.remoteAddress ||
     '127.0.0.1';
-  const ua = (req.headers['user-agent'] as string) || 'ElevatorCRM Client';
+  const ua = (req.headers['user-agent'] as string) || 'SkywardCRM Client';
 
   try {
     const { email, password, rememberMe } = req.body;
@@ -1452,7 +1452,7 @@ apiRouter.post(
         designation: designation ? String(designation).trim() : null,
         phone: phone ? String(phone).trim() : null,
         department: department || 'Sales',
-        region: region || 'Bengaluru HQ',
+        region: region || 'Pune HQ',
         reportingManagerId: parseOptionalInt(reportingManagerId),
         isActive: true,
       });
@@ -1976,7 +1976,7 @@ apiRouter.post(
       }
 
       const data = parsed.data;
-      const projectLocation = data.projectLocation || data.address || 'Bengaluru';
+      const projectLocation = data.projectLocation || data.address || 'Pune';
       const leadSource =
         data.leadSource || (req.user?.role === 'telecaller' ? 'Telecalling' : 'Website');
       const buildingType = data.buildingType || data.elevatorType || 'Residential';
@@ -2179,7 +2179,7 @@ apiRouter.patch(
       }
       const rawLocation = body.projectLocation !== undefined ? body.projectLocation : body.address;
       if (rawLocation !== undefined) {
-        updateFields.projectLocation = String(rawLocation ?? '').trim() || lead.projectLocation || 'Bengaluru';
+        updateFields.projectLocation = String(rawLocation ?? '').trim() || lead.projectLocation || 'Pune';
       }
       if (body.leadSource) updateFields.leadSource = String(body.leadSource).trim();
       const rawBuilding = body.buildingType !== undefined ? body.buildingType : body.elevatorType;
@@ -3762,12 +3762,12 @@ apiRouter.get('/settings', requireAuth, requireStaff, async (_req: AuthRequest, 
       res.json(sanitizeCompanySettings(doc));
     } else {
       res.json({
-        companyName: 'Apex Elevators & Escalators Ltd.',
+        companyName: 'Skyward Elevators Pvt. Ltd.',
         tagline: 'Elevating Safety, Engineering & Performance',
-        address: 'Plot 42, Metro Industrial Estate, Phase II, Bengaluru',
-        contactEmail: 'sales@apexelevators.com',
-        contactPhone: '+91 98201 55678',
-        taxId: 'GSTIN: 29AABCA1234F1Z9',
+        address: 'Unit 402, Skyward Commercial Hub, Baner Road, Baner, Pune - 411045, Maharashtra',
+        contactEmail: 'sales@skywardelevators.in',
+        contactPhone: '+91 20 6720 4500',
+        taxId: 'GSTIN: 27AABCS1234F1Z5',
         currency: 'INR',
         customerPortalEnabled: false,
       });
@@ -3903,7 +3903,7 @@ apiRouter.patch(
         const id = await getNextSequence('company_settings');
         await CompanySettings.create({
           id,
-          companyName: 'Apex Elevators & Escalators Ltd.',
+          companyName: 'Skyward Elevators Pvt. Ltd.',
           currency: 'INR',
           customerPortalEnabled: true,
           ...updateFields,
@@ -4300,12 +4300,12 @@ apiRouter.get(
 async function getCompanyHeaderForEmail() {
   const doc = await CompanySettings.findOne({}).lean();
   return {
-    companyName: doc?.companyName || 'Apex Elevators & Escalators Ltd.',
+    companyName: doc?.companyName || 'Skyward Elevators Pvt. Ltd.',
     tagline: doc?.tagline || 'Elevating Safety, Engineering & Performance',
-    address: doc?.address || 'Plot 42, Metro Industrial Estate, Phase II, Bengaluru',
-    email: doc?.contactEmail || 'sales@apexelevators.com',
-    phone: doc?.contactPhone || '+91 98201 55678',
-    taxId: doc?.taxId || 'GSTIN: 29AABCA1234F1Z9',
+    address: doc?.address || 'Unit 402, Skyward Commercial Hub, Baner Road, Baner, Pune - 411045, Maharashtra',
+    email: doc?.contactEmail || 'sales@skywardelevators.in',
+    phone: doc?.contactPhone || '+91 20 6720 4500',
+    taxId: doc?.taxId || 'GSTIN: 27AABCS1234F1Z5',
     currency: doc?.currency || 'INR',
   };
 }
@@ -4753,7 +4753,7 @@ apiRouter.get(
           designation: u.designation || null,
           phone: u.phone || null,
           department: u.department || 'Sales',
-          region: u.region || 'Bengaluru HQ',
+          region: u.region || 'Pune HQ',
           isActive: u.isActive,
           hasPassword,
           signInMethod: hasPassword
@@ -4845,7 +4845,7 @@ apiRouter.post(
 // AI ASSISTANT CHATBOT (POST /api/chat)
 // ============================================================
 
-const CRM_ASSISTANT_SYSTEM_INSTRUCTION = `You are the "Elevator CRM Assistant", a friendly, concise, and expert in-app guide built into the Elevator Sales CRM web application. Your job is to help guests, clients, sales executives, telecallers, engineers, commercial executives, managers, directors, and owners navigate and understand every feature of the platform.
+const CRM_ASSISTANT_SYSTEM_INSTRUCTION = `You are the "Skyward CRM Assistant", a friendly, concise, and expert in-app guide built into the Skyward Elevators CRM web application (headquartered in Pune, Maharashtra). Your job is to help guests, clients, sales executives, telecallers, engineers, commercial executives, managers, directors, and owners navigate and understand every feature of the platform.
 
 Core Modules & Features:
 - Dashboard: Real-time sales KPIs, pipeline funnel overview, urgent follow-up reminders, and quick-action shortcuts (New Lead, Schedule Visit, New Enquiry, New Quotation, Log Call).
@@ -4890,7 +4890,7 @@ Response Style Guidelines:
 - Be concise, helpful, and easy to scan using short bullet points or brief numbered steps.
 - Tailor navigation tips to the user's current page and role when provided in context.
 - Never claim to access live private database records (you are an interactive guide and trainer, not a live database query tool).
-- Keep answers strictly focused on Elevator Sales CRM features, roles, and workflows. If asked unrelated questions, politely steer back to the CRM.
+- Keep answers strictly focused on Skyward Elevators CRM features, roles, and workflows. If asked unrelated questions, politely steer back to the CRM.
 - Never mention API keys, environment variables, secrets, or internal source code file paths unless explaining an admin-level error.`;
 
 const chatRequestSchema = z.object({
@@ -5025,7 +5025,7 @@ export async function handleChatRequest(req: Request, res: Response): Promise<vo
   if (!ai) {
     res.status(503).json({
       error:
-        'The Elevator CRM Assistant is currently offline because GEMINI_API_KEY is not configured. Please add it in Settings > Secrets to enable AI responses.',
+        'The Skyward CRM Assistant is currently offline because GEMINI_API_KEY is not configured. Please add it in Settings > Secrets to enable AI responses.',
       configured: false,
     });
     return;

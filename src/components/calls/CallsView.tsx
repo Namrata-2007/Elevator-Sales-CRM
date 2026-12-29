@@ -456,7 +456,7 @@ export const CallsView: React.FC<CallsViewProps> = ({
                     required
                     value={newCall.mobileNumber}
                     onChange={(e) => setNewCall({ ...newCall, mobileNumber: e.target.value })}
-                    placeholder="e.g. +91 98201 12345"
+                    placeholder="e.g. +91 98220 12345"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                   />
                 </div>

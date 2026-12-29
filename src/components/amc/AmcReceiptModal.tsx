@@ -37,12 +37,12 @@ export const AmcReceiptModal: React.FC<AmcReceiptModalProps> = ({
       .then((res) => setCompany(res))
       .catch(() => {
         setCompany({
-          companyName: 'Apex Elevators & Escalators Ltd.',
+          companyName: 'Skyward Elevators Pvt. Ltd.',
           tagline: 'Elevating Safety, Engineering & Performance',
-          address: 'Plot 42, Metro Industrial Estate, Phase II, Bengaluru',
-          contactEmail: 'sales@apexelevators.com',
-          contactPhone: '+91 98201 55678',
-          taxId: 'GSTIN: 29AABCA1234F1Z9',
+          address: 'Unit 402, Skyward Commercial Hub, Baner Road, Baner, Pune - 411045, Maharashtra',
+          contactEmail: 'sales@skywardelevators.in',
+          contactPhone: '+91 20 6720 4500',
+          taxId: 'GSTIN: 27AABCS1234F1Z5',
           currency: 'INR',
         });
       });
@@ -98,7 +98,7 @@ export const AmcReceiptModal: React.FC<AmcReceiptModalProps> = ({
                 </div>
                 <div>
                   <h2 className="text-lg font-bold text-slate-900 tracking-tight">
-                    {company?.companyName || 'Apex Elevators & Escalators Ltd.'}
+                    {company?.companyName || 'Skyward Elevators Pvt. Ltd.'}
                   </h2>
                   <p className="text-xs text-slate-500">
                     {company?.tagline || 'Elevating Safety, Engineering & Performance'}
@@ -121,7 +121,10 @@ export const AmcReceiptModal: React.FC<AmcReceiptModalProps> = ({
                     )}
                   </div>
                   {company?.taxId && (
-                    <div className="text-[11px] font-mono text-slate-600 mt-1">{company.taxId}</div>
+                    <div className="text-[11px] font-mono text-slate-600 mt-1">
+                      {company.taxId}
+                      {company.taxId.includes('27') ? ' (State Code: 27 — Maharashtra)' : ''}
+                    </div>
                   )}
                 </div>
               </div>
@@ -216,7 +219,7 @@ export const AmcReceiptModal: React.FC<AmcReceiptModalProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between text-slate-700">
-                  <span>GST</span>
+                  <span>GST (Maharashtra — Place of Supply: Pune)</span>
                   <span className="font-medium tabular-nums">
                     {formatCurrency(contract.gstAmount)}
                   </span>

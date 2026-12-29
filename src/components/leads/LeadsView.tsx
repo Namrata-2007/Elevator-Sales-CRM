@@ -89,7 +89,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
     mobileNumber: '',
     email: '',
     projectName: '',
-    projectLocation: 'Bengaluru',
+    projectLocation: 'Pune',
     leadSource: 'Website' as LeadSource,
     buildingType: 'Residential' as BuildingType,
     numberOfFloors: 4,
@@ -181,7 +181,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       mobileNumber: '',
       email: '',
       projectName: '',
-      projectLocation: 'Bengaluru',
+      projectLocation: 'Pune',
       leadSource: 'Website',
       buildingType: 'Residential',
       numberOfFloors: 4,
@@ -239,7 +239,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
     const customerName = formData.customerName.trim();
     const mobileNumber = formData.mobileNumber.trim();
     const projectName = formData.projectName.trim();
-    const projectLocation = formData.projectLocation.trim() || 'Bengaluru';
+    const projectLocation = formData.projectLocation.trim() || 'Pune';
 
     if (!customerName || !mobileNumber || !projectName) {
       const msg = 'Customer name, mobile number, and project name are required.';
@@ -692,7 +692,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                     type="text"
                     value={formData.companyName}
                     onChange={(e) => setFormData({ ...formData, companyName: e.target.value })}
-                    placeholder="e.g. Prestige Builders Pvt Ltd"
+                    placeholder="e.g. Sahyadri Realty Pvt. Ltd."
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-500"
                   />
                 </div>
@@ -720,7 +720,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                     type="email"
                     value={formData.email}
                     onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                    placeholder="e.g. contact@prestige.com"
+                    placeholder="e.g. contact@sahyadrirealty.in"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-500"
                   />
                 </div>
@@ -734,7 +734,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                     required
                     value={formData.projectName}
                     onChange={(e) => setFormData({ ...formData, projectName: e.target.value })}
-                    placeholder="e.g. Prestige Grand Tower"
+                    placeholder="e.g. Baner Crest Tower"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-500"
                   />
                 </div>
@@ -746,11 +746,22 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   <input
                     type="text"
                     required
+                    list="pune-locations-list"
                     value={formData.projectLocation}
                     onChange={(e) => setFormData({ ...formData, projectLocation: e.target.value })}
-                    placeholder="e.g. Indiranagar, Bengaluru"
+                    placeholder="e.g. Baner, Pune"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-500"
                   />
+                  <datalist id="pune-locations-list">
+                    <option value="Hinjewadi, Pune" />
+                    <option value="Baner, Pune" />
+                    <option value="Kharadi, Pune" />
+                    <option value="Magarpatta, Pune" />
+                    <option value="Viman Nagar, Pune" />
+                    <option value="Wakad, Pune" />
+                    <option value="Kothrud, Pune" />
+                    <option value="Shivajinagar, Pune" />
+                  </datalist>
                 </div>
 
                 <div>
