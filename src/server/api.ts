@@ -1,5 +1,6 @@
 import express, { Request, Response } from 'express';
 import crypto from 'crypto';
+import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
 import {
   cleanDoc,
@@ -4130,3 +4131,241 @@ apiRouter.post(
   }
 );
 
+// ============================================================
+// AI ASSISTANT CHATBOT (POST /api/chat)
+// ============================================================
+
+const CRM_ASSISTANT_SYSTEM_INSTRUCTION = `You are the "Elevator CRM Assistant", a friendly, concise, and expert in-app guide built into the Elevator Sales CRM web application. Your job is to help guests, clients, sales executives, telecallers, engineers, commercial executives, managers, directors, and owners navigate and understand every feature of the platform.
+
+Core Modules & Features:
+- Dashboard: Real-time sales KPIs, pipeline funnel overview, urgent follow-up reminders, and quick-action shortcuts (New Lead, Schedule Visit, New Enquiry, New Quotation, Log Call).
+- Leads Management: Capture, filter, search, qualify, and assign elevator leads with automatic duplicate detection (mobile/email/project). Track statuses from New -> Contacted -> Meeting Scheduled -> Site Visit Completed -> Enquiry Received -> Quotation Submitted -> Negotiation -> Order Won / Order Lost, and sources (Referral, Website, IndiaMART, Advertisement, Telecalling, Other).
+- Site Visits: Schedule on-site inspections for leads, assign engineers or sales reps, record visit outcomes, hoistway/pit/overhead/shaft measurements, and link directly to enquiries.
+- Technical Enquiries: Capture detailed elevator specifications (passenger, goods, hospital, residential, commercial, industrial), stops/floors, capacity, speed, door type, machine room type, and hand off directly to create a quotation.
+- Quotations & Revisions: Generate structured elevator quotations from technical enquiries, track pricing/terms, manage multiple quotation revisions with full version history, submit for manager approval, and track won/lost bids.
+- Client Projects: Internal staff view to manage elevator requirement submissions submitted via the Client Portal, update project status, assign teams, and trigger confirmation/completion emails (logged safely to console when SMTP email is disabled).
+- Follow-ups: Schedule and track pending, overdue, and completed customer follow-ups with notification bell reminders in the top header.
+- Call Records (Call Logs): Log outbound and inbound calls, outcomes, notes, and quickly convert promising calls into leads.
+- Reports & CSV Exports: Generate sales, pipeline, lead-source, and team performance reports with CSV export support.
+- Sales & Visitor Analytics (Owner/Admin): Monitor website visitor tracking (guest vs registered, device/browser/OS, referrals, total visits), page visit timestamps and time spent, and CRM engagement trends.
+- Activity Monitoring & Audit Logs: Track user login/logout history, active sessions, security events (failed logins/lockouts/password resets), and detailed audit logs for record creation, updates, deletions, and report exports.
+- Owner Admin Panel & Settings / RBAC Matrix (Owner/Admin): Manage company employee accounts, reset employee passwords securely, inspect role permissions, configure company profile settings, and monitor database health.
+- Client / Customer Portal: Dedicated, isolated portal where clients can submit new elevator project requirements, track only their own project status, and print formatted project receipts.
+
+User Roles & Permissions:
+- Owner / Admin (Super Admin): Full access across all CRM modules, Owner Admin Panel, Employee Account management, Visitor Analytics, Audit Logs, Monitoring, and Settings & RBAC Matrix.
+- Director: Executive pipeline oversight, reporting, Activity Monitoring, and Audit Logs.
+- Sales Manager: Team oversight, lead assignment, quotation reviews/approvals, reports, and Activity Monitoring.
+- Sales Executive / Field Sales Representative: Manage field leads, schedule site visits, record measurements, submit enquiries, and prepare quotations.
+- Business Development Executive / Company Employee: Access internal CRM workflows including Leads, Quotations, Client Projects, Follow-ups, and Calls (no Owner Admin/Settings access).
+- Telecaller (Telecalling Executive): Manage outbound/inbound Call Records, qualify prospects, and capture new leads.
+- Site / Technical Engineer: Conduct site visits, record hoistway/shaft specifications, and review technical enquiries.
+- Commercial Executive: Handle commercial bids, pricing negotiations, and quotation revisions.
+- Client / Customer Portal: Strictly isolated to the Client Portal only — can submit elevator requirements and view/print their own project status and receipts; cannot access any internal CRM, employee, lead, or owner pages.
+
+Step-by-Step Workflows:
+- Sign Up & Log In: Use email & password or "Continue with Google". Click "Create an Account" on the Login page to register with Full Name, Email, Phone, Password (min 8 chars, upper, lower, number), Confirm Password, and Role. Use "Forgot Password" to recover access.
+- Capture & Qualify a Lead: Open Leads Management (or top Quick Action + New Lead) -> enter customer, project, location, building type, and source -> duplicate check alerts if already present -> save and assign -> update status as the deal progresses.
+- Schedule & Log a Site Visit: Open Site Visits -> click Schedule Visit -> pick the lead, date/time, and assignee -> complete the visit with hoistway/site notes and mark completed.
+- Create & Revise a Quotation: Open Technical Enquiries -> open or create an enquiry -> click Create Quotation to prefill specs -> enter pricing/terms and save -> use Revisions inside Quotations to create updated versions without losing prior quotes.
+- Track Follow-ups & Call Logs: Use Follow-ups to schedule reminders (urgent ones appear in the header bell icon) and Call Records to log call outcomes and convert calls to leads.
+- Client Requirement & Receipt: Sign in as a Client -> submit project requirements in Client Portal -> view your project tracker and click Print Receipt for a clean printable summary.
+- Export Analytics & Reports: Open Reports & Analytics (or Visitor Analytics for Owners) -> filter by date/criteria -> export data as CSV.
+
+Response Style Guidelines:
+- Be concise, helpful, and easy to scan using short bullet points or brief numbered steps.
+- Tailor navigation tips to the user's current page and role when provided in context.
+- Never claim to access live private database records (you are an interactive guide and trainer, not a live database query tool).
+- Keep answers strictly focused on Elevator Sales CRM features, roles, and workflows. If asked unrelated questions, politely steer back to the CRM.
+- Never mention API keys, environment variables, secrets, or internal source code file paths unless explaining an admin-level error.`;
+
+const chatRequestSchema = z.object({
+  message: z.string().trim().min(1, 'Please enter a message.').max(2000, 'Message is too long (max 2000 characters).'),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().max(3000),
+      })
+    )
+    .max(12)
+    .optional(),
+  context: z
+    .object({
+      currentPage: z.string().max(100).optional(),
+      userRole: z.string().max(60).optional(),
+    })
+    .optional(),
+});
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function buildChatPrompt(
+  message: string,
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>,
+  context?: { currentPage?: string; userRole?: string }
+): string {
+  const parts: string[] = [];
+
+  if (context?.currentPage || context?.userRole) {
+    const meta: string[] = [];
+    if (context.currentPage) meta.push(`Current page: ${context.currentPage}`);
+    if (context.userRole) meta.push(`User role: ${context.userRole}`);
+    parts.push(`[Session context — ${meta.join(', ')}]`);
+  }
+
+  if (history && history.length > 0) {
+    const transcript = history
+      .slice(-10)
+      .map((item) => `${item.role === 'user' ? 'User' : 'Assistant'}: ${item.content.trim()}`)
+      .join('\n');
+    parts.push(`Recent conversation:\n${transcript}`);
+  }
+
+  parts.push(`User question: ${message}`);
+  return parts.join('\n\n');
+}
+
+function getFriendlyGeminiErrorMessage(err: unknown): {
+  status: number;
+  message: string;
+  errorCode: string;
+} {
+  const errObj = err && typeof err === 'object' ? (err as Record<string, any>) : null;
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const lower = raw.toLowerCase();
+  const statusHint = Number(errObj?.status || errObj?.code || 0);
+
+  if (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied') ||
+    statusHint === 403 ||
+    lower.includes('403')
+  ) {
+    return {
+      status: 502,
+      errorCode: 'AUTH_ERROR',
+      message:
+        'The AI Assistant could not authenticate with Gemini. Please verify your GEMINI_API_KEY in Settings > Secrets and try again.',
+    };
+  }
+
+  if (
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    statusHint === 429 ||
+    lower.includes('429')
+  ) {
+    return {
+      status: 429,
+      errorCode: 'RATE_LIMITED',
+      message:
+        'The AI Assistant has reached its current rate limit. Please wait a moment and try again, or upgrade your API quota in Settings > Secrets.',
+    };
+  }
+
+  if (lower.includes('not_found') || statusHint === 404 || lower.includes('404')) {
+    return {
+      status: 502,
+      errorCode: 'MODEL_NOT_FOUND',
+      message:
+        'The configured AI model is currently unavailable. Please try again shortly.',
+    };
+  }
+
+  if (lower.includes('invalid_argument') || statusHint === 400 || lower.includes('400')) {
+    return {
+      status: 502,
+      errorCode: 'INVALID_REQUEST',
+      message:
+        'The AI Assistant could not process that request format. Please try rephrasing your question.',
+    };
+  }
+
+  return {
+    status: 502,
+    errorCode: 'UPSTREAM_ERROR',
+    message:
+      'I ran into a temporary issue generating a response. Please try again in a moment.',
+  };
+}
+
+export async function handleChatRequest(req: Request, res: Response): Promise<void> {
+  const parsed = chatRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid chat request.',
+    });
+    return;
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error:
+        'The Elevator CRM Assistant is currently offline because GEMINI_API_KEY is not configured. Please add it in Settings > Secrets to enable AI responses.',
+      configured: false,
+    });
+    return;
+  }
+
+  const { message, history, context } = parsed.data;
+  const prompt = buildChatPrompt(message, history, context);
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const interaction = await Promise.race([
+        ai.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          input: prompt,
+          system_instruction: CRM_ASSISTANT_SYSTEM_INSTRUCTION,
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+        }),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('Request timeout after 15000ms')), 15000);
+        }),
+      ]);
+
+      const reply = interaction.output_text?.trim();
+      if (!reply) {
+        res.status(502).json({
+          error:
+            'I received an empty response while processing your question. Please try rephrasing it.',
+        });
+        return;
+      }
+
+      res.json({ reply });
+      return;
+    } catch (error) {
+      lastError = error;
+      const errMsg = error instanceof Error ? error.message.toLowerCase() : '';
+      const isTransient =
+        errMsg.includes('503') ||
+        errMsg.includes('500') ||
+        errMsg.includes('unavailable') ||
+        errMsg.includes('fetch failed');
+      if (!isTransient || attempt === 1) break;
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  }
+
+  console.error('Gemini chat error:', lastError instanceof Error ? lastError.message : lastError);
+  const mapped = getFriendlyGeminiErrorMessage(lastError);
+  res.status(mapped.status).json({ error: mapped.message, errorCode: mapped.errorCode });
+}
+
+apiRouter.post('/chat', handleChatRequest);

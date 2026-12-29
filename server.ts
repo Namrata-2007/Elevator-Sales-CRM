@@ -1,4 +1,5 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config({ override: false });
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -10,7 +11,7 @@ import {
   isDatabaseConnected,
   scheduleDatabaseReconnect,
 } from './src/db/index.ts';
-import { apiRouter } from './src/server/api.ts';
+import { apiRouter, handleChatRequest } from './src/server/api.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,10 +47,16 @@ async function startServer() {
     try {
       await connectDatabase();
     } catch {
-      console.warn(
-        `MongoDB Atlas not connected yet (${getDatabaseStatus()}). ${getDatabaseUnavailableMessage()}`
-      );
-      scheduleDatabaseReconnect();
+      const status = getDatabaseStatus();
+      if (global._mongooseLastErrorLogged !== status) {
+        global._mongooseLastErrorLogged = status;
+        console.warn(
+          `MongoDB Atlas not connected yet (${status}). ${getDatabaseUnavailableMessage()}`
+        );
+      }
+      if (status !== 'auth_failed') {
+        scheduleDatabaseReconnect();
+      }
     }
   } else {
     console.warn(
@@ -111,6 +118,10 @@ async function startServer() {
       emailMode: emailEnabled && smtpConfigured ? 'smtp_active' : 'console_log',
     });
   });
+
+  // Mount AI Assistant endpoint before MongoDB readiness guard so it works
+  // on the Login/Signup pages and even while the database is reconnecting.
+  app.post('/api/chat', handleChatRequest);
 
   // Fail fast with 503 instead of buffering/hanging when MongoDB is not connected
   app.use('/api', (_req, res, next) => {

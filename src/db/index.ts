@@ -17,10 +17,104 @@ declare global {
   var _mongooseReconnectDelayMs: number | undefined;
   var _mongooseLastErrorKind: DatabaseStatus | undefined;
   var _mongooseLastErrorLogged: string | undefined;
+  var _mongooseHasPlaceholderPassword: boolean | undefined;
 }
 
 const MIN_RECONNECT_DELAY_MS = 15_000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
+
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function encodeComponentPreservingPct(value: string): string {
+  try {
+    return encodeURIComponent(decodeURIComponent(value));
+  } catch {
+    return encodeURIComponent(value);
+  }
+}
+
+/**
+ * Normalizes a MongoDB connection URI without ever logging or exposing it.
+ * - Strips accidental whitespace or wrapping quotes from secret values.
+ * - Safely URL-encodes unencoded special characters inside username/password
+ *   (e.g., @, #, $, %, :, /, ?) that otherwise cause Atlas "bad auth" errors.
+ */
+function normalizeMongoUri(raw: string): { uri: string; hasPlaceholder: boolean } {
+  const cleaned = stripWrappingQuotes(raw);
+  const schemeMatch = cleaned.match(/^(mongodb(?:\+srv)?:\/\/)(.*)$/i);
+  if (!schemeMatch) {
+    return { uri: cleaned, hasPlaceholder: false };
+  }
+
+  const scheme = schemeMatch[1];
+  const rest = schemeMatch[2];
+
+  // Separate host/path/query by finding the first '/' or '?' after the authority segment
+  // only after locating the last '@' that precedes the path/query.
+  const firstSlash = rest.indexOf('/');
+  const firstQuery = rest.indexOf('?');
+  let authorityEnd = rest.length;
+  if (firstSlash !== -1) authorityEnd = Math.min(authorityEnd, firstSlash);
+  if (firstQuery !== -1) authorityEnd = Math.min(authorityEnd, firstQuery);
+
+  // Use the last '@' inside the authority portion so passwords containing '@' still parse.
+  // If a password also contained a raw '/', check whether another '@' exists before '?'.
+  let atIdx = rest.lastIndexOf('@', authorityEnd - 1);
+  if (atIdx === -1 && firstQuery !== -1) {
+    const fallbackAt = rest.lastIndexOf('@', firstQuery - 1);
+    if (fallbackAt !== -1) {
+      atIdx = fallbackAt;
+      const nextSlashAfterAt = rest.indexOf('/', atIdx + 1);
+      authorityEnd =
+        nextSlashAfterAt !== -1 ? Math.min(nextSlashAfterAt, firstQuery) : firstQuery;
+    }
+  } else if (atIdx === -1) {
+    const fallbackAt = rest.lastIndexOf('@');
+    if (fallbackAt !== -1) {
+      atIdx = fallbackAt;
+      const nextSlashAfterAt = rest.indexOf('/', atIdx + 1);
+      authorityEnd = nextSlashAfterAt !== -1 ? nextSlashAfterAt : rest.length;
+    }
+  }
+
+  if (atIdx === -1) {
+    return { uri: cleaned, hasPlaceholder: false };
+  }
+
+  const userInfo = rest.slice(0, atIdx);
+  const hostAndRemainder = rest.slice(atIdx + 1);
+  const colonIdx = userInfo.indexOf(':');
+  if (colonIdx === -1) {
+    const encodedUser = encodeComponentPreservingPct(userInfo);
+    return { uri: `${scheme}${encodedUser}@${hostAndRemainder}`, hasPlaceholder: false };
+  }
+
+  const rawUser = userInfo.slice(0, colonIdx);
+  const rawPass = userInfo.slice(colonIdx + 1);
+  const lowerPass = rawPass.toLowerCase();
+  const hasPlaceholder =
+    lowerPass === '<db_password>' ||
+    lowerPass === '<password>' ||
+    /^<.+>$/.test(rawPass.trim());
+
+  const encodedUser = encodeComponentPreservingPct(rawUser);
+  const encodedPass = encodeComponentPreservingPct(rawPass);
+
+  return {
+    uri: `${scheme}${encodedUser}:${encodedPass}@${hostAndRemainder}`,
+    hasPlaceholder,
+  };
+}
 
 function hasMongoUri(): boolean {
   return Boolean(process.env.MONGODB_URI?.trim());
@@ -87,7 +181,11 @@ function attachConnectionListeners(): void {
 
   mongoose.connection.on('disconnected', () => {
     global._mongooseConn = undefined;
-    if (hasMongoUri() && !global._mongoosePromise) {
+    if (
+      hasMongoUri() &&
+      !global._mongoosePromise &&
+      global._mongooseLastErrorKind !== 'auth_failed'
+    ) {
       scheduleDatabaseReconnect();
     }
   });
@@ -122,7 +220,10 @@ export function getDatabaseUnavailableMessage(): string {
     case 'not_configured':
       return 'Database is not configured. Set MONGODB_URI to your MongoDB Atlas connection string and restart the server.';
     case 'auth_failed':
-      return 'MongoDB Atlas authentication failed. Verify the username and password in MONGODB_URI and restart the server.';
+      if (global._mongooseHasPlaceholderPassword) {
+        return 'MongoDB Atlas authentication failed because MONGODB_URI still contains a placeholder password (like <db_password>). Replace it with your real Database Access password (without < or > brackets) in Settings > Secrets and restart the server.';
+      }
+      return 'MongoDB Atlas authentication failed. In MongoDB Atlas -> Security -> Database Access, verify the username and password match MONGODB_URI (remove any < > brackets around the password, ensure the user has readWrite permissions, and update MONGODB_URI in Settings > Secrets).';
     case 'ip_whitelist_or_unreachable':
       return 'MongoDB Atlas cluster is unreachable. In MongoDB Atlas go to Security -> Network Access -> IP Access List, allow 0.0.0.0/0 (or your host outbound IP), and confirm your cluster is not paused. The server will retry automatically.';
     case 'connecting':
@@ -133,7 +234,14 @@ export function getDatabaseUnavailableMessage(): string {
 }
 
 export function scheduleDatabaseReconnect(): void {
-  if (!hasMongoUri() || isDatabaseConnected() || global._mongooseReconnectTimer) {
+  const status = getDatabaseStatus();
+  if (
+    !hasMongoUri() ||
+    isDatabaseConnected() ||
+    global._mongooseReconnectTimer ||
+    status === 'auth_failed' ||
+    status === 'not_configured'
+  ) {
     return;
   }
 
@@ -161,13 +269,17 @@ export async function connectDatabase(): Promise<typeof mongoose> {
     return global._mongooseConn;
   }
 
-  const uri = process.env.MONGODB_URI?.trim();
-  if (!uri) {
+  const rawUri = process.env.MONGODB_URI?.trim();
+  if (!rawUri) {
     global._mongooseLastErrorKind = 'not_configured';
+    global._mongooseHasPlaceholderPassword = false;
     throw new Error(
       'MONGODB_URI environment variable is required to connect to MongoDB Atlas.'
     );
   }
+
+  const { uri, hasPlaceholder } = normalizeMongoUri(rawUri);
+  global._mongooseHasPlaceholderPassword = hasPlaceholder;
 
   attachConnectionListeners();
 
@@ -183,6 +295,7 @@ export async function connectDatabase(): Promise<typeof mongoose> {
         global._mongooseReconnectDelayMs = MIN_RECONNECT_DELAY_MS;
         global._mongooseLastErrorKind = undefined;
         global._mongooseLastErrorLogged = undefined;
+        global._mongooseHasPlaceholderPassword = false;
         console.log('Connected to MongoDB Atlas');
         return conn;
       })

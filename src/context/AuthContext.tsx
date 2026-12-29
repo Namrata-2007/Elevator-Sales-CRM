@@ -357,10 +357,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { redirectTab: res.redirectTab || 'dashboard' };
       } catch (backendErr: any) {
         const backendMsg = String(backendErr?.message || '');
-        // Do not fallback if account is explicitly locked or deactivated in CRM database
+        // Do not fallback if account is explicitly locked/deactivated or database is unavailable
+        const lowerBackendMsg = backendMsg.toLowerCase();
         if (
-          backendMsg.toLowerCase().includes('locked') ||
-          backendMsg.toLowerCase().includes('deactivated')
+          lowerBackendMsg.includes('locked') ||
+          lowerBackendMsg.includes('deactivated') ||
+          lowerBackendMsg.includes('mongodb atlas') ||
+          lowerBackendMsg.includes('database is not') ||
+          lowerBackendMsg.includes('database is temporarily')
         ) {
           throw backendErr;
         }
@@ -406,6 +410,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         lower.includes('locked') ||
         lower.includes('deactivated') ||
         lower.includes('not configured') ||
+        lower.includes('mongodb atlas') ||
+        lower.includes('database is not') ||
+        lower.includes('database is temporarily') ||
         lower.includes('wrong-password') ||
         lower.includes('invalid-credential');
       if (isExpectedUserError) {

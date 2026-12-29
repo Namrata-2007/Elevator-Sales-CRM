@@ -20,6 +20,7 @@ import { SettingsView } from './components/settings/SettingsView.tsx';
 import { ClientPortalView } from './components/client/ClientPortalView.tsx';
 import { ClientProjectsView } from './components/projects/ClientProjectsView.tsx';
 import { OwnerAdminView } from './components/owner/OwnerAdminView.tsx';
+import { CrmChatbotWidget } from './components/chat/CrmChatbotWidget.tsx';
 import { Enquiry, isClientRole, isOwnerRole } from './types/crm.ts';
 import { initVisitorTracking, recordPageVisit } from './lib/visitorTracker.ts';
 import { RefreshCw, ShieldAlert } from 'lucide-react';
@@ -104,31 +105,41 @@ const MainApp: React.FC = () => {
   }
 
   if (!user) {
-    if (authMode === 'signup') {
-      return (
-        <SignupView
-          onBackToLogin={(prefillEmail) => {
-            clearAuthError();
-            if (prefillEmail) setLoginPrefillEmail(prefillEmail);
-            setAuthMode('login');
-          }}
-        />
-      );
-    }
     return (
-      <LoginView
-        initialEmail={loginPrefillEmail}
-        onOpenSignup={() => {
-          clearAuthError();
-          setAuthMode('signup');
-        }}
-      />
+      <>
+        {authMode === 'signup' ? (
+          <SignupView
+            onBackToLogin={(prefillEmail) => {
+              clearAuthError();
+              if (prefillEmail) setLoginPrefillEmail(prefillEmail);
+              setAuthMode('login');
+            }}
+          />
+        ) : (
+          <LoginView
+            initialEmail={loginPrefillEmail}
+            onOpenSignup={() => {
+              clearAuthError();
+              setAuthMode('signup');
+            }}
+          />
+        )}
+        <CrmChatbotWidget
+          currentPage={authMode === 'signup' ? 'Signup Page' : 'Login Page'}
+          userRole={null}
+        />
+      </>
     );
   }
 
   // Strict RBAC Isolation: Client accounts ONLY see the dedicated Client Portal
   if (isClientRole(user.role)) {
-    return <ClientPortalView />;
+    return (
+      <>
+        <ClientPortalView />
+        <CrmChatbotWidget currentPage="Client Portal" userRole={user.role} />
+      </>
+    );
   }
 
   const isOwner = isOwnerRole(user.role);
@@ -223,6 +234,11 @@ const MainApp: React.FC = () => {
 
       {currentTab === 'settings' &&
         (isOwner ? <SettingsView /> : renderRestricted('Settings & RBAC Matrix'))}
+
+      <CrmChatbotWidget
+        currentPage={TAB_PAGE_NAMES[currentTab] || currentTab}
+        userRole={user.role}
+      />
     </AppLayout>
   );
 };
