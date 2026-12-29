@@ -20,6 +20,8 @@ import {
   Printer,
   ChevronRight,
   TrendingUp,
+  Wrench,
+  AlertCircle,
 } from 'lucide-react';
 import { api, formatCurrency, formatDate } from '../../lib/api.ts';
 import {
@@ -37,6 +39,9 @@ import { useAuth } from '../../context/AuthContext.tsx';
 
 interface QuotationsViewProps {
   initialEnquiry?: Enquiry | null;
+  onCreateAmcFromQuotation?: (quotation: Quotation) => void;
+  openCreateTrigger?: number;
+  onClearOpenCreateTrigger?: () => void;
 }
 
 const STATUS_OPTIONS: QuotationStatus[] = [
@@ -52,7 +57,12 @@ const STATUS_OPTIONS: QuotationStatus[] = [
   'Expired',
 ];
 
-export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }) => {
+export const QuotationsView: React.FC<QuotationsViewProps> = ({
+  initialEnquiry,
+  onCreateAmcFromQuotation,
+  openCreateTrigger,
+  onClearOpenCreateTrigger,
+}) => {
   const { user } = useAuth();
   const { showToast } = useToast();
 
@@ -78,6 +88,8 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
   const [revisionQuote, setRevisionQuote] = useState<Quotation | null>(null);
   const [feedbackQuote, setFeedbackQuote] = useState<Quotation | null>(null);
   const [viewingQuote, setViewingQuote] = useState<Quotation | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Form State
   const [formData, setFormData] = useState({
@@ -143,11 +155,12 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
 
   const openCreateModal = (prefillEnq?: Enquiry | null) => {
     setEditingQuote(null);
+    setFormError(null);
     const targetEnq = prefillEnq || (enquiries.length > 0 ? enquiries[0] : null);
 
     setFormData({
       enquiryId: targetEnq ? String(targetEnq.id) : '',
-      leadId: targetEnq ? String(targetEnq.leadId) : '',
+      leadId: targetEnq?.leadId ? String(targetEnq.leadId) : '',
       customerName: targetEnq ? targetEnq.customerName : '',
       projectName: targetEnq ? targetEnq.projectName : '',
       numberOfLifts: targetEnq ? targetEnq.liftQuantity : 1,
@@ -165,36 +178,73 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
     setIsCreateModalOpen(true);
   };
 
+  useEffect(() => {
+    if (openCreateTrigger && openCreateTrigger > 0) {
+      openCreateModal(initialEnquiry);
+      onClearOpenCreateTrigger?.();
+    }
+  }, [openCreateTrigger]);
+
   const handleEnquirySelect = (enqIdStr: string) => {
     const selected = enquiries.find((e) => String(e.id) === enqIdStr);
     if (selected) {
       setFormData((prev) => ({
         ...prev,
         enquiryId: enqIdStr,
-        leadId: String(selected.leadId),
+        leadId: selected.leadId ? String(selected.leadId) : '',
         customerName: selected.customerName,
         projectName: selected.projectName,
         numberOfLifts: selected.liftQuantity,
         quotationAmount: selected.expectedBudget ? String(selected.expectedBudget) : prev.quotationAmount,
         notes: `Quotation based on technical enquiry ${selected.enquiryNumber} (${selected.liftType} Elevator, ${selected.ratedCapacity})`,
       }));
+    } else {
+      setFormData((prev) => ({ ...prev, enquiryId: '' }));
     }
   };
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+    if (!formData.customerName.trim()) {
+      setFormError('Customer name is required.');
+      return;
+    }
+    if (!formData.projectName.trim()) {
+      setFormError('Project name is required.');
+      return;
+    }
+    const parsedAmount = Number(String(formData.quotationAmount).replace(/[,₹\s]/g, ''));
+    if (!formData.quotationAmount || !Number.isFinite(parsedAmount) || parsedAmount < 0) {
+      setFormError('Please enter a valid non-negative quotation amount.');
+      return;
+    }
+    setSubmitting(true);
     try {
+      const payload = {
+        ...formData,
+        customerName: formData.customerName.trim(),
+        projectName: formData.projectName.trim(),
+        quotationAmount: parsedAmount,
+        enquiryId: formData.enquiryId ? parseInt(formData.enquiryId, 10) : null,
+        leadId: formData.leadId ? parseInt(formData.leadId, 10) : null,
+      };
       if (editingQuote) {
-        await api.updateQuotation(editingQuote.id, formData);
+        await api.updateQuotation(editingQuote.id, payload);
         showToast(`Quotation ${editingQuote.quotationNumber} updated!`, 'success');
       } else {
-        const created = await api.createQuotation(formData);
+        const created = await api.createQuotation(payload);
         showToast(`Quotation ${created.quotationNumber} generated successfully!`, 'success');
       }
       setIsCreateModalOpen(false);
       loadData();
     } catch (err: any) {
-      showToast(err.message || 'Operation failed', 'error');
+      console.error('Quotation save error:', err);
+      const msg = err?.message || 'Failed to save quotation.';
+      setFormError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -264,8 +314,9 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
+            type="button"
             onClick={() => openCreateModal()}
-            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors"
+            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" /> Create Quotation
           </button>
@@ -485,6 +536,16 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
                           Status
                         </button>
 
+                        {q.status === 'Order Won' && onCreateAmcFromQuotation && (
+                          <button
+                            onClick={() => onCreateAmcFromQuotation(q)}
+                            title="Create AMC Contract"
+                            className="px-2 py-1 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 rounded text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Wrench className="w-3 h-3" /> Create AMC Contract
+                          </button>
+                        )}
+
                         {(user?.role === 'admin' || user?.role === 'manager') && (
                           <button
                             onClick={() => handleDelete(q.id)}
@@ -506,18 +567,32 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
 
       {/* Add / Edit Quotation Modal */}
       {isCreateModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 my-8">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <h2 className="text-base sm:text-lg font-bold text-slate-900">
                 {editingQuote ? `Edit Quotation ${editingQuote.quotationNumber}` : 'Create Commercial Quotation'}
               </h2>
-              <button onClick={() => setIsCreateModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setIsCreateModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleFormSubmit} className="space-y-4 text-xs">
+            {formError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleFormSubmit} noValidate className="space-y-4 text-xs">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
                   Link Elevator Technical Enquiry
@@ -659,9 +734,10 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow-xs"
+                  disabled={submitting}
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-xl shadow-xs cursor-pointer"
                 >
-                  Generate Quotation
+                  {submitting ? 'Saving...' : editingQuote ? 'Save Changes' : 'Generate Quotation'}
                 </button>
               </div>
             </form>
@@ -671,7 +747,7 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
 
       {/* Add Revision Modal */}
       {revisionQuote && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
@@ -738,7 +814,7 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
 
       {/* Update Feedback & Status Modal */}
       {feedbackQuote && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
@@ -819,8 +895,8 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({ initialEnquiry }
 
       {/* View Quotation Proposal / Revisions Modal */}
       {viewingQuote && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-3xl w-full p-6 shadow-2xl space-y-5 my-8">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-3xl w-full p-6 shadow-2xl space-y-5 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
                 <div className="flex items-center gap-2">

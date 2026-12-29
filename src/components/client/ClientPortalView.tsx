@@ -11,11 +11,13 @@ import {
   AlertCircle,
   Loader2,
   ArrowUpDown,
+  Wrench,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { api, formatDateTime } from '../../lib/api.ts';
 import { ClientProject, CompanySettings } from '../../types/crm.ts';
 import { ProjectReceipt } from './ProjectReceipt.tsx';
+import { AmcView } from '../amc/AmcView.tsx';
 
 const BUILDING_TYPES = ['Residential', 'Commercial', 'Hospital', 'Industrial', 'Hotel', 'Other'];
 const LIFT_TYPES = ['Passenger', 'Goods / Freight', 'Hospital / Stretcher', 'Home Lift', 'Capsule / Panoramic'];
@@ -36,7 +38,7 @@ export const ClientPortalView: React.FC = () => {
   const [company, setCompany] = useState<(CompanySettings & { emailConfigured?: boolean }) | null>(null);
   const [projects, setProjects] = useState<ClientProject[]>([]);
   const [loading, setLoading] = useState(true);
-  const [activeSection, setActiveSection] = useState<'submit' | 'projects'>('submit');
+  const [activeSection, setActiveSection] = useState<'submit' | 'projects' | 'amc'>('submit');
   const [selectedReceipt, setSelectedReceipt] = useState<ClientProject | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'warning' | 'error'; message: string } | null>(null);
@@ -243,6 +245,18 @@ export const ClientPortalView: React.FC = () => {
           >
             <FileText className="w-4 h-4" />
             My Projects & Receipts ({projects.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('amc')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition cursor-pointer ${
+              activeSection === 'amc'
+                ? 'border-blue-600 text-blue-700'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Wrench className="w-4 h-4" />
+            AMC & Renewals
           </button>
         </div>
 
@@ -580,6 +594,10 @@ export const ClientPortalView: React.FC = () => {
               </div>
             )}
           </div>
+        )}
+
+        {activeSection === 'amc' && (
+          <AmcView isClientMode company={company} />
         )}
       </main>
 

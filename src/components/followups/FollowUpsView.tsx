@@ -37,6 +37,9 @@ export const FollowUpsView: React.FC = () => {
   // Modals
   const [isScheduleOpen, setIsScheduleOpen] = useState(false);
   const [completingTask, setCompletingTask] = useState<FollowUp | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [completeError, setCompleteError] = useState<string | null>(null);
 
   // Schedule Follow-up Form
   const [formData, setFormData] = useState({
@@ -86,6 +89,7 @@ export const FollowUpsView: React.FC = () => {
   }, []);
 
   const openScheduleModal = () => {
+    setFormError(null);
     const firstLead = leads[0];
     setFormData({
       leadId: firstLead ? String(firstLead.id) : '',
@@ -111,22 +115,50 @@ export const FollowUpsView: React.FC = () => {
         projectName: selected.projectName,
         assignedUserId: selected.assignedUserId ? String(selected.assignedUserId) : prev.assignedUserId,
       }));
+    } else {
+      setFormData((prev) => ({ ...prev, leadId: '' }));
     }
   };
 
   const handleScheduleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+    if (!formData.customerName.trim()) {
+      setFormError('Customer name is required (select a lead or enter a name).');
+      return;
+    }
+    if (!formData.dueDate) {
+      setFormError('Due date is required.');
+      return;
+    }
+    if (!formData.followUpNotes.trim()) {
+      setFormError('Follow-up notes / agenda are required.');
+      return;
+    }
+    setSubmitting(true);
     try {
-      const created = await api.createFollowUp(formData);
+      const created = await api.createFollowUp({
+        ...formData,
+        leadId: formData.leadId ? parseInt(formData.leadId, 10) : null,
+        quotationId: formData.quotationId ? parseInt(formData.quotationId, 10) : null,
+        customerName: formData.customerName.trim(),
+        projectName: formData.projectName.trim() || 'Direct Follow-up',
+      });
       showToast(`Follow-up ${created.followUpNumber} scheduled!`, 'success');
       setIsScheduleOpen(false);
       loadData();
     } catch (err: any) {
-      showToast(err.message || 'Failed to schedule', 'error');
+      console.error('Schedule follow-up error:', err);
+      const msg = err?.message || 'Failed to schedule follow-up.';
+      setFormError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const openCompleteModal = (task: FollowUp) => {
+    setCompleteError(null);
     setCompletingTask(task);
     setCompleteData({
       completedNotes: 'Spoke with client. Discussed elevator speed and cabin finishes.',
@@ -141,6 +173,12 @@ export const FollowUpsView: React.FC = () => {
   const handleCompleteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!completingTask) return;
+    setCompleteError(null);
+    if (!completeData.completedNotes.trim()) {
+      setCompleteError('Discussion outcome notes are required.');
+      return;
+    }
+    setSubmitting(true);
     try {
       await api.updateFollowUp(completingTask.id, {
         status: 'Completed',
@@ -160,7 +198,12 @@ export const FollowUpsView: React.FC = () => {
       setCompletingTask(null);
       loadData();
     } catch (err: any) {
-      showToast(err.message || 'Operation failed', 'error');
+      console.error('Complete follow-up error:', err);
+      const msg = err?.message || 'Operation failed';
+      setCompleteError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -212,8 +255,9 @@ export const FollowUpsView: React.FC = () => {
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
+            type="button"
             onClick={openScheduleModal}
-            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors"
+            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" /> Schedule Follow-up
           </button>
@@ -416,33 +460,71 @@ export const FollowUpsView: React.FC = () => {
 
       {/* Schedule Follow-up Modal */}
       {isScheduleOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <h2 className="text-base font-bold text-slate-900">Schedule Client Follow-up</h2>
-              <button onClick={() => setIsScheduleOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setIsScheduleOpen(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleScheduleSubmit} className="space-y-4 text-xs">
+            {formError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleScheduleSubmit} noValidate className="space-y-4 text-xs">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Related Lead <span className="text-rose-500">*</span>
+                  Related Lead <span className="text-slate-400 font-normal">(Optional)</span>
                 </label>
                 <select
-                  required
                   value={formData.leadId}
                   onChange={(e) => handleLeadSelect(e.target.value)}
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
                 >
-                  <option value="">Select lead...</option>
+                  <option value="">Direct follow-up (or link a lead)...</option>
                   {leads.map((l) => (
                     <option key={l.id} value={l.id}>
                       {l.leadNumber} - {l.customerName} ({l.projectName})
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Customer Name <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.customerName}
+                    onChange={(e) => setFormData({ ...formData, customerName: e.target.value })}
+                    placeholder="e.g. Ramesh Patel"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Project Name</label>
+                  <input
+                    type="text"
+                    value={formData.projectName}
+                    onChange={(e) => setFormData({ ...formData, projectName: e.target.value })}
+                    placeholder="e.g. Skyview Heights"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -504,9 +586,10 @@ export const FollowUpsView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow-xs"
+                  disabled={submitting}
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-xl shadow-xs cursor-pointer"
                 >
-                  Schedule Follow-up
+                  {submitting ? 'Saving...' : 'Schedule Follow-up'}
                 </button>
               </div>
             </form>
@@ -516,8 +599,8 @@ export const FollowUpsView: React.FC = () => {
 
       {/* Complete Task & Reschedule Modal */}
       {completingTask && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
@@ -527,12 +610,26 @@ export const FollowUpsView: React.FC = () => {
                   {completingTask.customerName} • {completingTask.projectName}
                 </p>
               </div>
-              <button onClick={() => setCompletingTask(null)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setCompletingTask(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleCompleteSubmit} className="space-y-4 text-xs">
+            {completeError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{completeError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleCompleteSubmit} noValidate className="space-y-4 text-xs">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
                   Discussion Outcome & Notes <span className="text-rose-500">*</span>
@@ -605,9 +702,10 @@ export const FollowUpsView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl shadow-xs"
+                  disabled={submitting}
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold rounded-xl shadow-xs cursor-pointer"
                 >
-                  Save & Complete
+                  {submitting ? 'Saving...' : 'Save & Complete'}
                 </button>
               </div>
             </form>

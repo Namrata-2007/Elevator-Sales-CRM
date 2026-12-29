@@ -20,8 +20,9 @@ import { SettingsView } from './components/settings/SettingsView.tsx';
 import { ClientPortalView } from './components/client/ClientPortalView.tsx';
 import { ClientProjectsView } from './components/projects/ClientProjectsView.tsx';
 import { OwnerAdminView } from './components/owner/OwnerAdminView.tsx';
+import { AmcView } from './components/amc/AmcView.tsx';
 import { CrmChatbotWidget } from './components/chat/CrmChatbotWidget.tsx';
-import { Enquiry, isClientRole, isOwnerRole } from './types/crm.ts';
+import { Enquiry, Quotation, isClientRole, isOwnerRole } from './types/crm.ts';
 import { initVisitorTracking, recordPageVisit } from './lib/visitorTracker.ts';
 import { RefreshCw, ShieldAlert } from 'lucide-react';
 
@@ -31,6 +32,7 @@ const TAB_PAGE_NAMES: Record<string, string> = {
   visits: 'Site Visits',
   enquiries: 'Technical Enquiries',
   quotations: 'Quotations & Sales',
+  amc: 'AMC & Renewals',
   'client-projects': 'Client Projects',
   followups: 'Follow-ups',
   calls: 'Call Records',
@@ -51,6 +53,12 @@ const MainApp: React.FC = () => {
 
   // Cross-module prefill states
   const [activeEnquiryForQuote, setActiveEnquiryForQuote] = useState<Enquiry | null>(null);
+  const [activeQuotationForAmc, setActiveQuotationForAmc] = useState<Quotation | null>(null);
+  const [openNewLeadTrigger, setOpenNewLeadTrigger] = useState(0);
+  const [openNewVisitTrigger, setOpenNewVisitTrigger] = useState(0);
+  const [openNewEnquiryTrigger, setOpenNewEnquiryTrigger] = useState(0);
+  const [openNewQuotationTrigger, setOpenNewQuotationTrigger] = useState(0);
+  const [openNewCallTrigger, setOpenNewCallTrigger] = useState(0);
 
   // Initialize visitor tracking immediately for both guests and registered users
   useEffect(() => {
@@ -151,15 +159,35 @@ const MainApp: React.FC = () => {
     trackPage(TAB_PAGE_NAMES[tab] || tab, `/${tab}`);
   };
 
-  const handleOpenNewLead = () => navigateTab('leads');
-  const handleOpenScheduleVisit = () => navigateTab('visits');
-  const handleOpenNewEnquiry = () => navigateTab('enquiries');
-  const handleOpenNewQuotation = () => navigateTab('quotations');
-  const handleOpenLogCall = () => navigateTab('calls');
+  const handleOpenNewLead = () => {
+    setOpenNewLeadTrigger((n) => n + 1);
+    navigateTab('leads');
+  };
+  const handleOpenScheduleVisit = () => {
+    setOpenNewVisitTrigger((n) => n + 1);
+    navigateTab('visits');
+  };
+  const handleOpenNewEnquiry = () => {
+    setOpenNewEnquiryTrigger((n) => n + 1);
+    navigateTab('enquiries');
+  };
+  const handleOpenNewQuotation = () => {
+    setOpenNewQuotationTrigger((n) => n + 1);
+    navigateTab('quotations');
+  };
+  const handleOpenLogCall = () => {
+    setOpenNewCallTrigger((n) => n + 1);
+    navigateTab('calls');
+  };
 
   const handleOpenCreateQuotationWithEnquiry = (enq: Enquiry) => {
     setActiveEnquiryForQuote(enq);
     navigateTab('quotations');
+  };
+
+  const handleCreateAmcFromQuotation = (quotation: Quotation) => {
+    setActiveQuotationForAmc(quotation);
+    navigateTab('amc');
   };
 
   const renderRestricted = (label: string) => (
@@ -203,17 +231,48 @@ const MainApp: React.FC = () => {
         />
       )}
 
-      {currentTab === 'leads' && <LeadsView />}
-      {currentTab === 'visits' && <SiteVisitsView />}
+      {currentTab === 'leads' && (
+        <LeadsView
+          openCreateTrigger={openNewLeadTrigger}
+          onClearOpenCreateTrigger={() => setOpenNewLeadTrigger(0)}
+        />
+      )}
+      {currentTab === 'visits' && (
+        <SiteVisitsView
+          openCreateTrigger={openNewVisitTrigger}
+          onClearOpenCreateTrigger={() => setOpenNewVisitTrigger(0)}
+        />
+      )}
       {currentTab === 'enquiries' && (
-        <EnquiriesView onOpenCreateQuotationWithEnquiry={handleOpenCreateQuotationWithEnquiry} />
+        <EnquiriesView
+          onOpenCreateQuotationWithEnquiry={handleOpenCreateQuotationWithEnquiry}
+          openCreateTrigger={openNewEnquiryTrigger}
+          onClearOpenCreateTrigger={() => setOpenNewEnquiryTrigger(0)}
+        />
       )}
       {currentTab === 'quotations' && (
-        <QuotationsView initialEnquiry={activeEnquiryForQuote} />
+        <QuotationsView
+          initialEnquiry={activeEnquiryForQuote}
+          onCreateAmcFromQuotation={handleCreateAmcFromQuotation}
+          openCreateTrigger={openNewQuotationTrigger}
+          onClearOpenCreateTrigger={() => setOpenNewQuotationTrigger(0)}
+        />
+      )}
+      {currentTab === 'amc' && (
+        <AmcView
+          initialQuotation={activeQuotationForAmc}
+          onClearInitialQuotation={() => setActiveQuotationForAmc(null)}
+        />
       )}
       {currentTab === 'client-projects' && <ClientProjectsView />}
       {currentTab === 'followups' && <FollowUpsView />}
-      {currentTab === 'calls' && <CallsView onOpenNewLead={handleOpenNewLead} />}
+      {currentTab === 'calls' && (
+        <CallsView
+          onOpenNewLead={handleOpenNewLead}
+          openCreateTrigger={openNewCallTrigger}
+          onClearOpenCreateTrigger={() => setOpenNewCallTrigger(0)}
+        />
+      )}
       {currentTab === 'reports' && <ReportsView />}
 
       {currentTab === 'owner-admin' &&

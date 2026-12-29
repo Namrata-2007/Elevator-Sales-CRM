@@ -193,28 +193,47 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
 
-          {(role === 'admin' || role === 'manager' || role === 'executive' || role === 'telecaller') && (
+          {(role === 'admin' ||
+            role === 'owner' ||
+            role === 'manager' ||
+            role === 'executive' ||
+            role === 'employee' ||
+            role === 'telecaller' ||
+            role === 'director') && (
             <button
+              type="button"
               onClick={onOpenNewLead}
-              className="flex items-center gap-1.5 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-xs transition-colors"
+              className="flex items-center gap-1.5 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-xs transition-colors cursor-pointer"
             >
               <Plus className="w-4 h-4" /> Add Lead
             </button>
           )}
 
-          {(role === 'admin' || role === 'manager' || role === 'executive' || role === 'engineer') && (
+          {(role === 'admin' ||
+            role === 'owner' ||
+            role === 'manager' ||
+            role === 'executive' ||
+            role === 'employee' ||
+            role === 'engineer') && (
             <button
+              type="button"
               onClick={onOpenScheduleVisit}
-              className="flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold shadow-xs transition-colors"
+              className="flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold shadow-xs transition-colors cursor-pointer"
             >
               <CalendarCheck className="w-4 h-4 text-indigo-600" /> Schedule Visit
             </button>
           )}
 
-          {(role === 'admin' || role === 'manager' || role === 'commercial') && (
+          {(role === 'admin' ||
+            role === 'owner' ||
+            role === 'manager' ||
+            role === 'executive' ||
+            role === 'employee' ||
+            role === 'commercial') && (
             <button
+              type="button"
               onClick={onOpenNewQuotation}
-              className="flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold shadow-xs transition-colors"
+              className="flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold shadow-xs transition-colors cursor-pointer"
             >
               <FileCheck2 className="w-4 h-4 text-emerald-600" /> Prepare Bid
             </button>

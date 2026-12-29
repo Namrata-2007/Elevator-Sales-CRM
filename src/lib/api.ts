@@ -25,6 +25,7 @@ import {
   ClientProject,
   EmailDeliveryResult,
   OwnerEmployeeSummary,
+  AmcContract,
 } from '../types/crm.ts';
 import { getVisitorIdHint, getVisitorSessionIdHint } from './visitorTracker.ts';
 
@@ -426,6 +427,75 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),
+  getSmtpStatus: () =>
+    request<{
+      enabled: boolean;
+      configured: boolean;
+      mode: 'smtp_active' | 'disabled' | 'not_configured';
+      source: 'env' | 'database' | 'none';
+      provider: 'gmail' | 'custom' | 'none';
+      host: string | null;
+      port: number | null;
+      secure: boolean;
+      user: string | null;
+      hasCredentials: boolean;
+      hasPassword: boolean;
+      from: string | null;
+    }>('/settings/smtp-status'),
+  saveSmtpSettings: (data: {
+    enabled?: boolean;
+    host?: string;
+    port?: number;
+    user?: string;
+    pass?: string;
+    from?: string;
+    clearPassword?: boolean;
+  }) =>
+    request<{
+      success: boolean;
+      message: string;
+      status: {
+        enabled: boolean;
+        configured: boolean;
+        mode: 'smtp_active' | 'disabled' | 'not_configured';
+        source: 'env' | 'database' | 'none';
+        provider: 'gmail' | 'custom' | 'none';
+        host: string | null;
+        port: number | null;
+        secure: boolean;
+        user: string | null;
+        hasCredentials: boolean;
+        hasPassword: boolean;
+        from: string | null;
+      };
+    }>('/settings/smtp', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  testSmtp: (toEmail?: string) =>
+    request<{
+      success: boolean;
+      message?: string;
+      messageId?: string;
+      error?: string;
+      status?: {
+        enabled: boolean;
+        configured: boolean;
+        mode: 'smtp_active' | 'disabled' | 'not_configured';
+        source: 'env' | 'database' | 'none';
+        provider: 'gmail' | 'custom' | 'none';
+        host: string | null;
+        port: number | null;
+        secure: boolean;
+        user: string | null;
+        hasCredentials: boolean;
+        hasPassword: boolean;
+        from: string | null;
+      };
+    }>('/settings/test-smtp', {
+      method: 'POST',
+      body: JSON.stringify({ toEmail }),
+    }),
 
   // User Activity & Session Monitoring
   getMonitoringSummary: () => request<MonitoringSummary>('/monitoring/summary'),
@@ -521,5 +591,43 @@ export const api = {
     request<{ success: boolean; message: string }>(`/owner/employees/${id}/reset-password`, {
       method: 'POST',
       body: JSON.stringify({ newPassword }),
+    }),
+
+  // AMC & Service Renewal Management
+  getAmcContracts: (params: Record<string, string> = {}) => {
+    const q = new URLSearchParams(params).toString();
+    return request<AmcContract[]>(`/amc${q ? `?${q}` : ''}`);
+  },
+  getAmcContract: (id: number) => request<AmcContract>(`/amc/${id}`),
+  createAmcContract: (data: Partial<AmcContract> & { gstRate?: number }) =>
+    request<AmcContract>('/amc', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateAmcContract: (id: number, data: Partial<AmcContract> & { gstRate?: number }) =>
+    request<AmcContract>(`/amc/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  renewAmcContract: (
+    id: number,
+    data: {
+      annualValue?: number;
+      contractType?: 'Comprehensive' | 'Non-Comprehensive';
+      serviceFrequency?: 'Monthly' | 'Bi-Monthly' | 'Quarterly';
+      notes?: string;
+    } = {}
+  ) =>
+    request<{ previous: AmcContract; renewed: AmcContract }>(`/amc/${id}/renew`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  deleteAmcContract: (id: number) =>
+    request<{ success: boolean }>(`/amc/${id}`, {
+      method: 'DELETE',
+    }),
+  sendAmcReminder: (id: number) =>
+    request<{ sent: boolean; message: string }>(`/amc/${id}/send-reminder`, {
+      method: 'POST',
     }),
 };

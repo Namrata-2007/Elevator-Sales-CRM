@@ -47,6 +47,7 @@ export async function loadUserPermissions(
     if (isOwnerRole(role)) {
       [
         'leads.view_all',
+        'leads.read',
         'leads.create',
         'leads.update',
         'leads.delete',
@@ -80,6 +81,7 @@ export async function loadUserPermissions(
       ].forEach((p) => permsSet.add(p));
     } else if (role === 'employee' || role === 'executive') {
       [
+        'leads.read',
         'leads.create',
         'leads.update',
         'visits.create',
@@ -91,7 +93,66 @@ export async function loadUserPermissions(
         'client_projects.view',
         'client_projects.manage',
       ].forEach((p) => permsSet.add(p));
-    } else if (role === 'manager' || role === 'engineer' || role === 'commercial' || role === 'director') {
+    } else if (role === 'manager') {
+      [
+        'leads.view_all',
+        'leads.read',
+        'leads.create',
+        'leads.update',
+        'leads.assign',
+        'visits.view_all',
+        'visits.create',
+        'visits.update',
+        'enquiries.view_all',
+        'enquiries.create',
+        'quotations.view_all',
+        'quotations.create',
+        'quotations.revise',
+        'quotations.approve',
+        'calls.view',
+        'calls.create',
+        'reports.view_team',
+        'reports.export',
+        'client_projects.view',
+        'client_projects.manage',
+      ].forEach((p) => permsSet.add(p));
+    } else if (role === 'telecaller') {
+      [
+        'leads.read',
+        'leads.create',
+        'leads.update',
+        'calls.view',
+        'calls.create',
+        'client_projects.view',
+      ].forEach((p) => permsSet.add(p));
+    } else if (role === 'director') {
+      [
+        'leads.view_all',
+        'leads.read',
+        'leads.create',
+        'leads.update',
+        'visits.view_all',
+        'enquiries.view_all',
+        'quotations.view_all',
+        'quotations.approve',
+        'reports.view_company',
+        'reports.view_team',
+        'reports.export',
+        'client_projects.view',
+        'client_projects.manage',
+      ].forEach((p) => permsSet.add(p));
+    } else if (role === 'commercial') {
+      [
+        'leads.read',
+        'leads.create',
+        'quotations.view_all',
+        'quotations.create',
+        'quotations.revise',
+        'client_projects.view',
+        'client_projects.manage',
+      ].forEach((p) => permsSet.add(p));
+    } else if (role === 'engineer') {
+      permsSet.add('leads.read');
       permsSet.add('client_projects.view');
       permsSet.add('client_projects.manage');
     } else if (isClientRole(role)) {
@@ -222,13 +283,18 @@ export const requireAuth = async (
   next: NextFunction
 ) => {
   const authHeader = req.headers.authorization;
-  const headerSessionId = (req.headers['x-session-id'] as string) || '';
+  const headerSessionId = ((req.headers['x-session-id'] as string) || '').trim();
 
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Unauthorized: Missing or invalid token header' });
+  let token = '';
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice('Bearer '.length).trim();
+  } else if (headerSessionId) {
+    token = headerSessionId;
   }
 
-  const token = authHeader.split('Bearer ')[1].trim();
+  if (!token) {
+    return res.status(401).json({ error: 'Unauthorized: Missing or invalid token header' });
+  }
 
   try {
     let targetUser: any = null;

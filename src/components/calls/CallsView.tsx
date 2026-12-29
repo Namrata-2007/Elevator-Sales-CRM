@@ -22,6 +22,8 @@ import { useToast } from '../../context/ToastContext.tsx';
 
 interface CallsViewProps {
   onOpenNewLead?: () => void;
+  openCreateTrigger?: number;
+  onClearOpenCreateTrigger?: () => void;
 }
 
 const OUTCOME_OPTIONS = [
@@ -34,7 +36,11 @@ const OUTCOME_OPTIONS = [
   'Ringing / No Answer',
 ];
 
-export const CallsView: React.FC<CallsViewProps> = ({ onOpenNewLead }) => {
+export const CallsView: React.FC<CallsViewProps> = ({
+  onOpenNewLead,
+  openCreateTrigger,
+  onClearOpenCreateTrigger,
+}) => {
   const { user } = useAuth();
   const { showToast } = useToast();
 
@@ -51,6 +57,7 @@ export const CallsView: React.FC<CallsViewProps> = ({ onOpenNewLead }) => {
   // Modal State
   const [isLogModalOpen, setIsLogModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [newCall, setNewCall] = useState({
     leadId: '',
     customerName: '',
@@ -83,6 +90,14 @@ export const CallsView: React.FC<CallsViewProps> = ({ onOpenNewLead }) => {
     loadData();
   }, []);
 
+  useEffect(() => {
+    if (openCreateTrigger && openCreateTrigger > 0) {
+      setFormError(null);
+      setIsLogModalOpen(true);
+      onClearOpenCreateTrigger?.();
+    }
+  }, [openCreateTrigger]);
+
   const handleLeadSelect = (leadIdStr: string) => {
     const selected = leads.find((l) => String(l.id) === leadIdStr);
     if (selected) {
@@ -94,28 +109,27 @@ export const CallsView: React.FC<CallsViewProps> = ({ onOpenNewLead }) => {
         discussionNotes: prev.discussionNotes || `Regarding ${selected.projectName} (${selected.requiredLiftQty} lifts)`,
       }));
     } else {
-      setNewCall((prev) => ({ ...prev, leadId: leadIdStr }));
+      setNewCall((prev) => ({ ...prev, leadId: '' }));
     }
   };
 
   const handleLogCallSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCall.customerName || !newCall.mobileNumber) {
-      showToast('Customer name and mobile number are required', 'error');
+    setFormError(null);
+    if (!newCall.customerName.trim() || !newCall.mobileNumber.trim()) {
+      const msg = 'Customer name and mobile number are required.';
+      setFormError(msg);
+      showToast(msg, 'error');
       return;
     }
 
     setSubmitting(true);
     try {
-      let finalLeadId = newCall.leadId;
-      // If no lead linked, either find or link first
-      if (!finalLeadId && leads.length > 0) {
-        finalLeadId = String(leads[0].id);
-      }
-
       await api.createCall({
         ...newCall,
-        leadId: finalLeadId ? parseInt(finalLeadId, 10) : 1,
+        customerName: newCall.customerName.trim(),
+        mobileNumber: newCall.mobileNumber.trim(),
+        leadId: newCall.leadId ? parseInt(newCall.leadId, 10) : null,
       });
 
       showToast(`Call record for ${newCall.customerName} logged successfully!`, 'success');
@@ -131,7 +145,10 @@ export const CallsView: React.FC<CallsViewProps> = ({ onOpenNewLead }) => {
       });
       loadData();
     } catch (err: any) {
-      showToast(err.message || 'Failed to log call', 'error');
+      console.error('Log call error:', err);
+      const msg = err?.message || 'Failed to log call';
+      setFormError(msg);
+      showToast(msg, 'error');
     } finally {
       setSubmitting(false);
     }
@@ -197,8 +214,12 @@ export const CallsView: React.FC<CallsViewProps> = ({ onOpenNewLead }) => {
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
-            onClick={() => setIsLogModalOpen(true)}
-            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 shadow-xs transition-colors"
+            type="button"
+            onClick={() => {
+              setFormError(null);
+              setIsLogModalOpen(true);
+            }}
+            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
           >
             <PhoneCall className="w-4 h-4" /> Log Customer Call
           </button>
@@ -361,8 +382,8 @@ export const CallsView: React.FC<CallsViewProps> = ({ onOpenNewLead }) => {
 
       {/* Log Call Modal */}
       {isLogModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
@@ -374,14 +395,25 @@ export const CallsView: React.FC<CallsViewProps> = ({ onOpenNewLead }) => {
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setIsLogModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600"
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleLogCallSubmit} className="space-y-3.5 text-xs">
+            {formError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleLogCallSubmit} noValidate className="space-y-3.5 text-xs">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
                   Link with Existing Lead (Optional)

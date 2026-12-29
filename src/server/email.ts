@@ -1,4 +1,12 @@
-import nodemailer from 'nodemailer';
+import {
+  createSmtpTransporter,
+  escapeHtml,
+  getFromAddress as mailerGetFromAddress,
+  getUnconfiguredReason,
+  isEmailEnabled as mailerIsEmailEnabled,
+  isSmtpConfigured,
+  isValidEmailAddress,
+} from '../lib/mailer.ts';
 
 export interface EmailDeliveryResult {
   sent: boolean;
@@ -39,39 +47,20 @@ export interface CompanyEmailHeader {
   website?: string;
 }
 
-function escapeHtml(value: unknown): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function isValidEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  return isValidEmailAddress(email);
 }
 
 export function isEmailEnabled(): boolean {
-  const flag = (process.env.EMAIL_ENABLED ?? '').trim().toLowerCase();
-  if (flag === 'false' || flag === '0' || flag === 'no') return false;
-  return true;
+  return mailerIsEmailEnabled();
 }
 
 export function isEmailConfigured(): boolean {
-  if (!isEmailEnabled()) return false;
-  return Boolean(
-    process.env.SMTP_HOST?.trim() &&
-      process.env.SMTP_USER?.trim() &&
-      process.env.SMTP_PASS?.trim()
-  );
+  return isSmtpConfigured();
 }
 
 function getEmailDisabledReason(): string {
-  if (!isEmailEnabled()) {
-    return 'Email sending is disabled (EMAIL_ENABLED=false). Details logged to server console.';
-  }
-  return 'SMTP email settings (SMTP_HOST, SMTP_USER, SMTP_PASS) are not configured. Details logged to server console.';
+  return getUnconfiguredReason();
 }
 
 function logEmailPreviewToConsole(params: {
@@ -81,7 +70,7 @@ function logEmailPreviewToConsole(params: {
   project: ProjectEmailPayload;
   reason: string;
 }): void {
-  console.info(
+  console.warn(
     `[EMAIL:CONSOLE_LOG] ${params.type} email NOT sent over SMTP (${params.reason})\n` +
       `  To: ${params.to}\n` +
       `  Subject: ${params.subject}\n` +
@@ -95,26 +84,11 @@ function logEmailPreviewToConsole(params: {
 }
 
 function createTransporter() {
-  const host = process.env.SMTP_HOST!.trim();
-  const port = Number(process.env.SMTP_PORT || 587);
-  const secure = process.env.SMTP_SECURE === 'true' || port === 465;
-
-  return nodemailer.createTransport({
-    host,
-    port,
-    secure,
-    auth: {
-      user: process.env.SMTP_USER!.trim(),
-      pass: process.env.SMTP_PASS!.trim(),
-    },
-  });
+  return createSmtpTransporter();
 }
 
 function getFromAddress(companyName: string): string {
-  const configured = process.env.SMTP_FROM?.trim();
-  if (configured) return configured;
-  const user = process.env.SMTP_USER?.trim() || 'no-reply@example.com';
-  return `"${companyName.replace(/"/g, '')}" <${user}>`;
+  return mailerGetFromAddress(companyName);
 }
 
 function formatDate(d?: Date | string | null): string {

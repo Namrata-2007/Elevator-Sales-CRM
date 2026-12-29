@@ -73,7 +73,7 @@ export interface ILead {
 export interface ISiteVisit {
   id: number;
   visitNumber: string;
-  leadId: number;
+  leadId?: number | null;
   projectName: string;
   siteAddress: string;
   contactPerson?: string | null;
@@ -98,7 +98,7 @@ export interface ISiteVisit {
 export interface IEnquiry {
   id: number;
   enquiryNumber: string;
-  leadId: number;
+  leadId?: number | null;
   projectName: string;
   customerName: string;
   mobileNumber?: string | null;
@@ -204,7 +204,7 @@ export interface IFollowUp {
 
 export interface ICallLog {
   id: number;
-  leadId: number;
+  leadId?: number | null;
   callerId?: number | null;
   customerName: string;
   mobileNumber: string;
@@ -238,6 +238,13 @@ export interface ICompanySettings {
   taxId?: string | null;
   currency: string;
   customerPortalEnabled: boolean;
+  smtpEnabled?: boolean;
+  smtpHost?: string | null;
+  smtpPort?: number | null;
+  smtpSecure?: boolean | null;
+  smtpUser?: string | null;
+  smtpPass?: string | null;
+  smtpFrom?: string | null;
   updatedAt: Date;
 }
 
@@ -399,6 +406,50 @@ export interface IClientProject {
   updatedAt: Date;
 }
 
+export interface IAmcServiceVisit {
+  visitDate: string;
+  status: 'Scheduled' | 'Completed' | 'Missed';
+  technicianName?: string | null;
+  remarks?: string | null;
+}
+
+export interface IAmcContract {
+  id: number;
+  amcCode: string;
+  clientName: string;
+  buildingName: string;
+  siteAddress: string;
+  contactPerson: string;
+  phone: string;
+  email: string;
+  leadId?: number | null;
+  quotationId?: number | null;
+  elevatorDetails: {
+    units: number;
+    elevatorType: string;
+    floors: number;
+    capacity: string;
+  };
+  contractType: 'Comprehensive' | 'Non-Comprehensive';
+  startDate: string;
+  endDate: string;
+  serviceFrequency: 'Monthly' | 'Bi-Monthly' | 'Quarterly';
+  annualValue: number;
+  gstAmount: number;
+  totalAmount: number;
+  paymentStatus: 'Paid' | 'Pending' | 'Partially Paid' | 'Overdue';
+  status: 'Active' | 'Expiring Soon' | 'Expired' | 'Renewed' | 'Cancelled';
+  assignedEngineerId?: number | null;
+  assignedExecutiveId?: number | null;
+  scheduledServices: IAmcServiceVisit[];
+  notes?: string | null;
+  renewedFromId?: number | null;
+  renewedToId?: number | null;
+  createdById?: number | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 // ==================== SCHEMAS ====================
 
 const counterSchema = new Schema<ICounter>(
@@ -482,7 +533,7 @@ const siteVisitSchema = new Schema<ISiteVisit>(
   {
     id: { type: Number, required: true, unique: true, index: true },
     visitNumber: { type: String, required: true, unique: true },
-    leadId: { type: Number, required: true, index: true },
+    leadId: { type: Number, default: null, index: true },
     projectName: { type: String, required: true },
     siteAddress: { type: String, required: true },
     contactPerson: { type: String, default: null },
@@ -512,7 +563,7 @@ const enquirySchema = new Schema<IEnquiry>(
   {
     id: { type: Number, required: true, unique: true, index: true },
     enquiryNumber: { type: String, required: true, unique: true },
-    leadId: { type: Number, required: true, index: true },
+    leadId: { type: Number, default: null, index: true },
     projectName: { type: String, required: true },
     customerName: { type: String, required: true },
     mobileNumber: { type: String, default: null },
@@ -648,7 +699,7 @@ const followUpSchema = new Schema<IFollowUp>(
 const callLogSchema = new Schema<ICallLog>(
   {
     id: { type: Number, required: true, unique: true, index: true },
-    leadId: { type: Number, required: true, index: true },
+    leadId: { type: Number, default: null, index: true },
     callerId: { type: Number, default: null, index: true },
     customerName: { type: String, required: true },
     mobileNumber: { type: String, required: true },
@@ -695,6 +746,13 @@ const companySettingsSchema = new Schema<ICompanySettings>(
     taxId: { type: String, default: 'GSTIN: 29AABCA1234F1Z9' },
     currency: { type: String, default: 'INR', required: true },
     customerPortalEnabled: { type: Boolean, default: true, required: true },
+    smtpEnabled: { type: Boolean, default: true },
+    smtpHost: { type: String, default: null },
+    smtpPort: { type: Number, default: 587 },
+    smtpSecure: { type: Boolean, default: null },
+    smtpUser: { type: String, default: null },
+    smtpPass: { type: String, default: null },
+    smtpFrom: { type: String, default: null },
   },
   {
     ...baseSchemaOptions,
@@ -912,6 +970,87 @@ const clientProjectSchema = new Schema<IClientProject>(
 );
 clientProjectSchema.index({ createdAt: -1 });
 
+const amcServiceVisitSchema = new Schema<IAmcServiceVisit>(
+  {
+    visitDate: { type: String, required: true },
+    status: {
+      type: String,
+      enum: ['Scheduled', 'Completed', 'Missed'],
+      default: 'Scheduled',
+      required: true,
+    },
+    technicianName: { type: String, default: null },
+    remarks: { type: String, default: null },
+  },
+  { _id: false }
+);
+
+const amcContractSchema = new Schema<IAmcContract>(
+  {
+    id: { type: Number, required: true, unique: true, index: true },
+    amcCode: { type: String, required: true, unique: true, index: true },
+    clientName: { type: String, required: true, trim: true },
+    buildingName: { type: String, required: true, trim: true },
+    siteAddress: { type: String, required: true, trim: true },
+    contactPerson: { type: String, required: true, trim: true },
+    phone: { type: String, required: true, trim: true },
+    email: { type: String, required: true, lowercase: true, trim: true, index: true },
+    leadId: { type: Number, default: null, index: true },
+    quotationId: { type: Number, default: null, index: true },
+    elevatorDetails: {
+      units: { type: Number, required: true, default: 1 },
+      elevatorType: { type: String, required: true, default: 'Passenger' },
+      floors: { type: Number, required: true, default: 5 },
+      capacity: { type: String, required: true, default: '8 Passengers / 544 kg' },
+    },
+    contractType: {
+      type: String,
+      enum: ['Comprehensive', 'Non-Comprehensive'],
+      required: true,
+      default: 'Comprehensive',
+      index: true,
+    },
+    startDate: { type: String, required: true, index: true },
+    endDate: { type: String, required: true, index: true },
+    serviceFrequency: {
+      type: String,
+      enum: ['Monthly', 'Bi-Monthly', 'Quarterly'],
+      required: true,
+      default: 'Monthly',
+    },
+    annualValue: { type: Number, required: true, default: 0 },
+    gstAmount: { type: Number, required: true, default: 0 },
+    totalAmount: { type: Number, required: true, default: 0 },
+    paymentStatus: {
+      type: String,
+      enum: ['Paid', 'Pending', 'Partially Paid', 'Overdue'],
+      required: true,
+      default: 'Pending',
+      index: true,
+    },
+    status: {
+      type: String,
+      enum: ['Active', 'Expiring Soon', 'Expired', 'Renewed', 'Cancelled'],
+      required: true,
+      default: 'Active',
+      index: true,
+    },
+    assignedEngineerId: { type: Number, default: null, index: true },
+    assignedExecutiveId: { type: Number, default: null, index: true },
+    scheduledServices: { type: [amcServiceVisitSchema], default: [] },
+    notes: { type: String, default: null },
+    renewedFromId: { type: Number, default: null },
+    renewedToId: { type: Number, default: null },
+    createdById: { type: Number, default: null },
+  },
+  {
+    ...baseSchemaOptions,
+    collection: 'amc_contracts',
+    timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' },
+  }
+);
+amcContractSchema.index({ createdAt: -1 });
+
 // ==================== MODELS ====================
 
 const getModel = <T>(name: string, schema: Schema<T>): Model<T> =>
@@ -940,3 +1079,4 @@ export const PageVisitLog = getModel<IPageVisitLog>('PageVisitLog', pageVisitLog
 export const LoginHistory = getModel<ILoginHistory>('LoginHistory', loginHistorySchema);
 export const SecurityEvent = getModel<ISecurityEvent>('SecurityEvent', securityEventSchema);
 export const ClientProject = getModel<IClientProject>('ClientProject', clientProjectSchema);
+export const AmcContract = getModel<IAmcContract>('AmcContract', amcContractSchema);

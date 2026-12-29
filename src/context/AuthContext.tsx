@@ -509,7 +509,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
       const formatted = formatAuthError(error);
-      console.error('Google sign-in error:', error);
+      const lower = formatted.toLowerCase();
+      const isExpectedDbError =
+        lower.includes('mongodb atlas') ||
+        lower.includes('database is not') ||
+        lower.includes('database is temporarily');
+      if (isExpectedDbError) {
+        console.warn('Google sign-in blocked by database status:', formatted);
+      } else {
+        console.error('Google sign-in error:', error);
+      }
       clearAuthSession();
       if (isMountedRef.current) {
         setAuthError(formatted);

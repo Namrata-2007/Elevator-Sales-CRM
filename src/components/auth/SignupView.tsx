@@ -26,7 +26,7 @@ interface SignupViewProps {
 
 const DESIGNATION_OPTIONS = [
   {
-    value: 'Sales Executive',
+    value: 'Sales Executive (Employee)',
     label: 'Sales Executive (Employee)',
     hint: 'Internal CRM leads, visits & quotations',
   },
@@ -59,7 +59,7 @@ export const SignupView: React.FC<SignupViewProps> = ({ onBackToLogin }) => {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [designation, setDesignation] = useState('Sales Executive');
+  const [designation, setDesignation] = useState('Sales Executive (Employee)');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);

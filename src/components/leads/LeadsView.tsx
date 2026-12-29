@@ -29,6 +29,8 @@ import { useAuth } from '../../context/AuthContext.tsx';
 interface LeadsViewProps {
   onOpenNewEnquiryWithLead?: (lead: Lead) => void;
   onOpenScheduleVisitWithLead?: (lead: Lead) => void;
+  openCreateTrigger?: number;
+  onClearOpenCreateTrigger?: () => void;
 }
 
 const STATUS_OPTIONS: LeadStatus[] = [
@@ -49,6 +51,8 @@ const BUILDING_TYPES: BuildingType[] = ['Residential', 'Commercial', 'Hospital',
 export const LeadsView: React.FC<LeadsViewProps> = ({
   onOpenNewEnquiryWithLead,
   onOpenScheduleVisitWithLead,
+  openCreateTrigger,
+  onClearOpenCreateTrigger,
 }) => {
   const { user } = useAuth();
   const { showToast } = useToast();
@@ -98,6 +102,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
   });
 
   const [duplicateWarning, setDuplicateWarning] = useState<Lead | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const fetchLeads = async () => {
@@ -136,6 +141,13 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
     fetchUsers();
   }, [statusFilter, sourceFilter, assignedFilter, dateRange.startDate, dateRange.endDate, sortField, sortOrder]);
 
+  useEffect(() => {
+    if (openCreateTrigger && openCreateTrigger > 0) {
+      openCreateModal();
+      onClearOpenCreateTrigger?.();
+    }
+  }, [openCreateTrigger]);
+
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     fetchLeads();
@@ -161,6 +173,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
   const openCreateModal = () => {
     setEditingLead(null);
     setDuplicateWarning(null);
+    setFormError(null);
     setFormData({
       customerName: '',
       companyName: '',
@@ -185,6 +198,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
   const openEditModal = (lead: Lead) => {
     setEditingLead(lead);
     setDuplicateWarning(null);
+    setFormError(null);
     setFormData({
       customerName: lead.customerName,
       companyName: lead.companyName || '',
@@ -220,22 +234,87 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+
+    const customerName = formData.customerName.trim();
+    const mobileNumber = formData.mobileNumber.trim();
+    const projectName = formData.projectName.trim();
+    const projectLocation = formData.projectLocation.trim() || 'Bengaluru';
+
+    if (!customerName || !mobileNumber || !projectName) {
+      const msg = 'Customer name, mobile number, and project name are required.';
+      setFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    if (mobileNumber.length < 6) {
+      const msg = 'Please enter a valid mobile number (at least 6 characters).';
+      setFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const emailTrimmed = formData.email.trim();
+    if (emailTrimmed && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailTrimmed)) {
+      const msg = 'Please enter a valid email address or leave it blank.';
+      setFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const budgetRaw = formData.estimatedBudget.trim();
+    let parsedBudget: number | null = null;
+    if (budgetRaw !== '') {
+      const num = Number(budgetRaw);
+      if (!Number.isFinite(num) || num < 0) {
+        const msg = 'Estimated budget must be a valid non-negative number.';
+        setFormError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+      parsedBudget = num;
+    }
+
+    const payload = {
+      customerName,
+      companyName: formData.companyName.trim() || null,
+      contactPerson: formData.contactPerson.trim() || null,
+      mobileNumber,
+      email: emailTrimmed || null,
+      projectName,
+      projectLocation,
+      leadSource: formData.leadSource || 'Website',
+      buildingType: formData.buildingType || 'Residential',
+      numberOfFloors: Math.max(1, Number(formData.numberOfFloors) || 4),
+      requiredLiftQty: Math.max(1, Number(formData.requiredLiftQty) || 1),
+      estimatedBudget: parsedBudget,
+      assignedUserId: formData.assignedUserId ? Number(formData.assignedUserId) : user?.id ?? null,
+      status: formData.status || 'New',
+      nextFollowUpDate: formData.nextFollowUpDate.trim() || null,
+      notes: formData.notes.trim() || null,
+    };
+
     setSubmitting(true);
     try {
       if (editingLead) {
-        await api.updateLead(editingLead.id, formData);
+        await api.updateLead(editingLead.id, payload);
         showToast(`Lead ${editingLead.leadNumber} updated successfully!`, 'success');
       } else {
-        const created = await api.createLead(formData);
+        const created = await api.createLead(payload);
         showToast(`Lead ${created.leadNumber} created successfully!`, 'success');
       }
       setIsCreateOpen(false);
-      fetchLeads();
+      setFormError(null);
+      await fetchLeads();
       if (selectedLead && editingLead && selectedLead.id === editingLead.id) {
         openLeadDetails(editingLead.id);
       }
     } catch (err: any) {
-      showToast(err.message || 'Submission failed', 'error');
+      console.error('Lead form submission error:', err);
+      const msg = err?.message || 'Failed to save lead. Please check the form fields.';
+      setFormError(msg);
+      showToast(msg, 'error');
     } finally {
       setSubmitting(false);
     }
@@ -287,8 +366,9 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
+            type="button"
             onClick={openCreateModal}
-            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors"
+            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer relative z-10"
           >
             <Plus className="w-4 h-4" /> Add Lead
           </button>
@@ -496,7 +576,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                         >
                           <Edit className="w-4 h-4" />
                         </button>
-                        {(user?.role === 'admin' || user?.role === 'manager') && (
+                        {(user?.role === 'admin' || user?.role === 'owner' || user?.role === 'manager') && (
                           <button
                             onClick={() => setDeleteConfirmId(lead.id)}
                             title="Delete Lead"
@@ -546,8 +626,8 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
 
       {/* Add / Edit Lead Modal */}
       {isCreateOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 my-8">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-slate-900">
@@ -555,7 +635,11 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                 </h2>
                 <p className="text-xs text-slate-500">Fill in client details and elevator requirements</p>
               </div>
-              <button onClick={() => setIsCreateOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setIsCreateOpen(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -573,7 +657,20 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
               </div>
             )}
 
-            <form onSubmit={handleFormSubmit} className="space-y-4 text-xs">
+            {formError && (
+              <div
+                role="alert"
+                className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-start gap-2.5"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold">Unable to save lead</div>
+                  <div>{formError}</div>
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={handleFormSubmit} noValidate className="space-y-4 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
@@ -714,7 +811,8 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   <label className="block font-semibold text-slate-700 mb-1">Estimated Budget (INR)</label>
                   <input
                     type="number"
-                    step="10000"
+                    min="0"
+                    step="any"
                     value={formData.estimatedBudget}
                     onChange={(e) => setFormData({ ...formData, estimatedBudget: e.target.value })}
                     placeholder="e.g. 2400000"

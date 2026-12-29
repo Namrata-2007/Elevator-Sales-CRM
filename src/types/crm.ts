@@ -747,3 +747,66 @@ export interface OwnerEmployeeSummary {
   createdAt?: string | null;
 }
 
+// ==================== AMC & SERVICE RENEWALS ====================
+
+export type AmcContractType = 'Comprehensive' | 'Non-Comprehensive';
+export type AmcServiceFrequency = 'Monthly' | 'Bi-Monthly' | 'Quarterly';
+export type AmcPaymentStatus = 'Paid' | 'Pending' | 'Partially Paid' | 'Overdue';
+export type AmcStatus = 'Active' | 'Expiring Soon' | 'Expired' | 'Renewed' | 'Cancelled';
+export type AmcServiceVisitStatus = 'Scheduled' | 'Completed' | 'Missed';
+
+export interface AmcElevatorDetails {
+  units: number;
+  elevatorType: string;
+  floors: number;
+  capacity: string;
+}
+
+export interface AmcServiceVisit {
+  visitDate: string;
+  status: AmcServiceVisitStatus;
+  technicianName?: string | null;
+  remarks?: string | null;
+}
+
+export interface AmcContract {
+  id: number;
+  amcCode: string;
+  clientName: string;
+  buildingName: string;
+  siteAddress: string;
+  contactPerson: string;
+  phone: string;
+  email: string;
+  leadId?: number | null;
+  quotationId?: number | null;
+  elevatorDetails: AmcElevatorDetails;
+  contractType: AmcContractType;
+  startDate: string;
+  endDate: string;
+  serviceFrequency: AmcServiceFrequency;
+  annualValue: number;
+  gstAmount: number;
+  totalAmount: number;
+  paymentStatus: AmcPaymentStatus;
+  status: AmcStatus;
+  assignedEngineerId?: number | null;
+  assignedExecutiveId?: number | null;
+  assignedEngineer?: {
+    id: number;
+    name: string;
+    email: string;
+  } | null;
+  assignedExecutive?: {
+    id: number;
+    name: string;
+    email: string;
+  } | null;
+  scheduledServices: AmcServiceVisit[];
+  notes?: string | null;
+  renewedFromId?: number | null;
+  renewedToId?: number | null;
+  createdById?: number | null;
+  createdAt: string;
+  updatedAt: string;
+}

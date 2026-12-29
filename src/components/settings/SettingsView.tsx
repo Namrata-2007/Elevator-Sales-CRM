@@ -21,9 +21,11 @@ import {
   ToggleLeft,
   ToggleRight,
   ShieldAlert,
+  Send,
+  AlertCircle,
 } from 'lucide-react';
 import { api } from '../../lib/api.ts';
-import { User, CompanySettings, UserRole, RolePermission } from '../../types/crm.ts';
+import { User, CompanySettings, UserRole, RolePermission, isOwnerRole } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
@@ -85,6 +87,35 @@ export const SettingsView: React.FC = () => {
     customerPortalEnabled: true,
   });
 
+  const canManageCompany = isOwnerRole(user?.role);
+
+  const [smtpStatus, setSmtpStatus] = useState<{
+    enabled: boolean;
+    configured: boolean;
+    mode: 'smtp_active' | 'disabled' | 'not_configured';
+    source: 'env' | 'database' | 'none';
+    provider: 'gmail' | 'custom' | 'none';
+    host: string | null;
+    port: number | null;
+    secure: boolean;
+    user: string | null;
+    hasCredentials: boolean;
+    hasPassword: boolean;
+    from: string | null;
+  } | null>(null);
+  const [smtpForm, setSmtpForm] = useState({
+    enabled: true,
+    host: 'smtp.gmail.com',
+    port: '587',
+    user: '',
+    pass: '',
+    from: '',
+  });
+  const [savingSmtp, setSavingSmtp] = useState(false);
+  const [testEmailTo, setTestEmailTo] = useState('');
+  const [testingSmtp, setTestingSmtp] = useState(false);
+  const [smtpTestFeedback, setSmtpTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
   const [usersList, setUsersList] = useState<User[]>([]);
   const [matrix, setMatrix] = useState<RolePermission[]>([]);
   const [loading, setLoading] = useState(true);
@@ -106,14 +137,27 @@ export const SettingsView: React.FC = () => {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [compRes, usersRes, matrixRes] = await Promise.all([
+      const [compRes, usersRes, matrixRes, smtpRes] = await Promise.all([
         api.getSettings(),
         api.getUsers(),
-        user?.role === 'admin' ? api.getPermissionMatrix() : Promise.resolve([]),
+        canManageCompany ? api.getPermissionMatrix() : Promise.resolve([]),
+        api.getSmtpStatus().catch(() => null),
       ]);
       if (compRes) setCompany(compRes);
       if (usersRes) setUsersList(usersRes);
       if (matrixRes) setMatrix(matrixRes);
+      if (smtpRes) {
+        setSmtpStatus(smtpRes);
+        setSmtpForm((prev) => ({
+          ...prev,
+          enabled: smtpRes.enabled !== false,
+          host: smtpRes.host || 'smtp.gmail.com',
+          port: String(smtpRes.port || 587),
+          user: smtpRes.user || '',
+          from: smtpRes.from || '',
+          pass: '',
+        }));
+      }
     } catch (err: any) {
       showToast(err.message || 'Failed to load settings', 'error');
     } finally {
@@ -125,10 +169,71 @@ export const SettingsView: React.FC = () => {
     loadAll();
   }, [user?.role]);
 
+  useEffect(() => {
+    if (user?.email && !testEmailTo) {
+      setTestEmailTo(user.email);
+    }
+  }, [user?.email]);
+
+  const handleSaveSmtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManageCompany) {
+      showToast('Only Owner / Admin can save SMTP settings', 'error');
+      return;
+    }
+    setSavingSmtp(true);
+    setSmtpTestFeedback(null);
+    try {
+      const res = await api.saveSmtpSettings({
+        enabled: smtpForm.enabled,
+        host: smtpForm.host.trim() || 'smtp.gmail.com',
+        port: Number(smtpForm.port) || 587,
+        user: smtpForm.user.trim(),
+        ...(smtpForm.pass.trim() ? { pass: smtpForm.pass.trim() } : {}),
+        from: smtpForm.from.trim() || smtpForm.user.trim(),
+      });
+      setSmtpStatus(res.status);
+      setSmtpForm((prev) => ({ ...prev, pass: '' }));
+      const msg = res.message || 'SMTP settings saved.';
+      setSmtpTestFeedback({ ok: true, text: msg });
+      showToast(msg, 'success');
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to save SMTP settings.';
+      setSmtpTestFeedback({ ok: false, text: msg });
+      showToast(msg, 'error');
+    } finally {
+      setSavingSmtp(false);
+    }
+  };
+
+  const handleTestSmtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManageCompany) {
+      showToast('Only Owner / Admin can test SMTP settings', 'error');
+      return;
+    }
+    setTestingSmtp(true);
+    setSmtpTestFeedback(null);
+    try {
+      const res = await api.testSmtp(testEmailTo.trim() || user?.email);
+      if (res.status) setSmtpStatus(res.status);
+      const msg = res.message || 'Test email delivered successfully.';
+      setSmtpTestFeedback({ ok: true, text: msg });
+      showToast(msg, 'success');
+    } catch (err: any) {
+      const msg = err?.message || 'SMTP test failed. Check your SMTP credentials and try again.';
+      setSmtpTestFeedback({ ok: false, text: msg });
+      showToast(msg, 'error');
+      api.getSmtpStatus().then((s) => setSmtpStatus(s)).catch(() => {});
+    } finally {
+      setTestingSmtp(false);
+    }
+  };
+
   const handleCompanySave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (user?.role !== 'admin') {
-      showToast('Only Admin can update company details', 'error');
+    if (!canManageCompany) {
+      showToast('Only Owner / Admin can update company details', 'error');
       return;
     }
     setSavingCompany(true);
@@ -171,8 +276,8 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleToggleUserStatus = async (targetUser: User) => {
-    if (user?.role !== 'admin') {
-      showToast('Only Admin can alter user status', 'error');
+    if (!canManageCompany) {
+      showToast('Only Owner / Admin can alter user status', 'error');
       return;
     }
     try {
@@ -185,8 +290,8 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleChangeRole = async (targetUser: User, newRole: UserRole) => {
-    if (user?.role !== 'admin') {
-      showToast('Only Admin can change roles', 'error');
+    if (!canManageCompany) {
+      showToast('Only Owner / Admin can change roles', 'error');
       return;
     }
     try {
@@ -199,8 +304,8 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleChangeReportingManager = async (targetUser: User, mgrIdStr: string) => {
-    if (user?.role !== 'admin') {
-      showToast('Only Admin can assign managers', 'error');
+    if (!canManageCompany) {
+      showToast('Only Owner / Admin can assign managers', 'error');
       return;
     }
     try {
@@ -221,11 +326,11 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleTogglePermission = async (role: string, perm: string) => {
-    if (user?.role !== 'admin') {
-      showToast('Only Admin can edit the permission matrix', 'error');
+    if (!canManageCompany) {
+      showToast('Only Owner / Admin can edit the permission matrix', 'error');
       return;
     }
-    if (role === 'admin') {
+    if (isOwnerRole(role)) {
       showToast('Administrator permissions cannot be revoked', 'error');
       return;
     }
@@ -306,7 +411,7 @@ export const SettingsView: React.FC = () => {
           <span>User Accounts & Team ({usersList.length})</span>
         </button>
 
-        {user?.role === 'admin' && (
+        {canManageCompany && (
           <button
             onClick={() => setActiveTab('rbac')}
             className={`flex items-center gap-2 px-3.5 py-2 rounded-xl transition-colors ${
@@ -333,7 +438,7 @@ export const SettingsView: React.FC = () => {
                   <p className="text-xs text-slate-500">Appears on technical proposals, quotes, and reports</p>
                 </div>
               </div>
-              {user?.role !== 'admin' && (
+              {!canManageCompany && (
                 <span className="text-[11px] text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full font-medium border border-amber-200">
                   Admin Edit Only
                 </span>
@@ -346,7 +451,7 @@ export const SettingsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Company Name</label>
                   <input
                     type="text"
-                    disabled={user?.role !== 'admin'}
+                    disabled={!canManageCompany}
                     value={company.companyName}
                     onChange={(e) => setCompany({ ...company, companyName: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl disabled:bg-slate-100"
@@ -357,7 +462,7 @@ export const SettingsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Tagline</label>
                   <input
                     type="text"
-                    disabled={user?.role !== 'admin'}
+                    disabled={!canManageCompany}
                     value={company.tagline || ''}
                     onChange={(e) => setCompany({ ...company, tagline: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl disabled:bg-slate-100"
@@ -368,7 +473,7 @@ export const SettingsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Contact Email</label>
                   <input
                     type="email"
-                    disabled={user?.role !== 'admin'}
+                    disabled={!canManageCompany}
                     value={company.contactEmail || ''}
                     onChange={(e) => setCompany({ ...company, contactEmail: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl disabled:bg-slate-100"
@@ -379,7 +484,7 @@ export const SettingsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Contact Phone</label>
                   <input
                     type="tel"
-                    disabled={user?.role !== 'admin'}
+                    disabled={!canManageCompany}
                     value={company.contactPhone || ''}
                     onChange={(e) => setCompany({ ...company, contactPhone: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl disabled:bg-slate-100"
@@ -390,7 +495,7 @@ export const SettingsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">GSTIN / Tax ID</label>
                   <input
                     type="text"
-                    disabled={user?.role !== 'admin'}
+                    disabled={!canManageCompany}
                     value={company.taxId || ''}
                     onChange={(e) => setCompany({ ...company, taxId: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl disabled:bg-slate-100"
@@ -401,7 +506,7 @@ export const SettingsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Currency</label>
                   <input
                     type="text"
-                    disabled={user?.role !== 'admin'}
+                    disabled={!canManageCompany}
                     value={company.currency}
                     onChange={(e) => setCompany({ ...company, currency: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl disabled:bg-slate-100"
@@ -413,14 +518,14 @@ export const SettingsView: React.FC = () => {
                 <label className="block font-semibold text-slate-700 mb-1">Headquarters & Factory Address</label>
                 <input
                   type="text"
-                  disabled={user?.role !== 'admin'}
+                  disabled={!canManageCompany}
                   value={company.address || ''}
                   onChange={(e) => setCompany({ ...company, address: e.target.value })}
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl disabled:bg-slate-100"
                 />
               </div>
 
-              {user?.role === 'admin' && (
+              {canManageCompany && (
                 <div className="flex justify-end pt-2">
                   <button
                     type="submit"
@@ -435,6 +540,219 @@ export const SettingsView: React.FC = () => {
             </form>
           </div>
 
+          {/* SMTP Email Service Card */}
+          <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4 text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Mail className="w-5 h-5 text-blue-600" />
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">SMTP Configuration</h3>
+                  <p className="text-slate-500 text-xs">
+                    Powers welcome emails, password reset codes, lead assignments, quotation updates, and AMC renewal reminders.
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold self-start sm:self-auto ${
+                  smtpStatus?.configured
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border border-amber-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    smtpStatus?.configured ? 'bg-emerald-500' : 'bg-amber-500'
+                  }`}
+                />
+                {smtpStatus?.configured
+                  ? `Configured (${smtpStatus.source === 'env' ? 'Env Secrets' : 'Saved in DB'})`
+                  : smtpStatus?.mode === 'disabled'
+                    ? 'Disabled'
+                    : 'Not Configured'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+              <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
+                <span className="text-slate-400 block text-[10px] uppercase font-bold">Provider</span>
+                <span className="text-slate-900 font-bold capitalize">
+                  {smtpStatus?.provider && smtpStatus.provider !== 'none'
+                    ? smtpStatus.provider
+                    : 'Not set'}
+                </span>
+              </div>
+              <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
+                <span className="text-slate-400 block text-[10px] uppercase font-bold">SMTP Host</span>
+                <span className="text-slate-900 font-bold truncate block">
+                  {smtpStatus?.host || 'smtp.gmail.com'}
+                </span>
+              </div>
+              <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
+                <span className="text-slate-400 block text-[10px] uppercase font-bold">Port / Security</span>
+                <span className="text-slate-900 font-bold">
+                  {smtpStatus?.port
+                    ? `${smtpStatus.port} (${smtpStatus.secure ? 'SSL/TLS' : 'STARTTLS'})`
+                    : '587 (STARTTLS)'}
+                </span>
+              </div>
+              <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
+                <span className="text-slate-400 block text-[10px] uppercase font-bold">Sender Address</span>
+                <span className="text-slate-900 font-bold truncate block">
+                  {smtpStatus?.from || '—'}
+                </span>
+              </div>
+            </div>
+
+            {canManageCompany && (
+              <form
+                onSubmit={handleSaveSmtp}
+                className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-slate-900 text-xs">
+                      Company SMTP Fallback Settings
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Used automatically if <code className="font-mono">SMTP_USER</code> /{' '}
+                      <code className="font-mono">SMTP_PASS</code> are not set in Settings &gt; Secrets. Spaces in Google App Passwords are stripped automatically.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={smtpForm.enabled}
+                      onChange={(e) => setSmtpForm({ ...smtpForm, enabled: e.target.checked })}
+                      className="w-3.5 h-3.5 rounded text-blue-600"
+                    />
+                    Enabled
+                  </label>
+                </div>
+
+                {smtpStatus?.source === 'env' && (
+                  <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                    Active credentials are currently loaded from environment secrets (<code className="font-mono">Settings &gt; Secrets</code>), which take priority over database values.
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">SMTP Host</label>
+                    <input
+                      type="text"
+                      value={smtpForm.host}
+                      onChange={(e) => setSmtpForm({ ...smtpForm, host: e.target.value })}
+                      placeholder="smtp.gmail.com"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      SMTP Port (587 STARTTLS or 465 SSL)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="65535"
+                      value={smtpForm.port}
+                      onChange={(e) => setSmtpForm({ ...smtpForm, port: e.target.value })}
+                      placeholder="587"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">SMTP User (Email)</label>
+                    <input
+                      type="email"
+                      value={smtpForm.user}
+                      onChange={(e) => setSmtpForm({ ...smtpForm, user: e.target.value })}
+                      placeholder="your-email@gmail.com"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      SMTP App Password{' '}
+                      {smtpStatus?.hasPassword && (
+                        <span className="text-emerald-700 font-normal">(Saved — leave blank to keep)</span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={smtpForm.pass}
+                      onChange={(e) => setSmtpForm({ ...smtpForm, pass: e.target.value })}
+                      placeholder="xxxx xxxx xxxx xxxx"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:border-blue-500 font-mono"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Sender Address (SMTP_FROM)
+                    </label>
+                    <input
+                      type="text"
+                      value={smtpForm.from}
+                      onChange={(e) => setSmtpForm({ ...smtpForm, from: e.target.value })}
+                      placeholder="Apex Elevators CRM <your-email@gmail.com>"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingSmtp}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-xl font-semibold shadow-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {savingSmtp ? 'Saving...' : 'Save SMTP Settings'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {canManageCompany && (
+              <form onSubmit={handleTestSmtp} className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <input
+                  type="email"
+                  required
+                  value={testEmailTo}
+                  onChange={(e) => setTestEmailTo(e.target.value)}
+                  placeholder="Recipient email for test message"
+                  className="flex-1 px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-500 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={testingSmtp}
+                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-xl font-semibold shadow-xs flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {testingSmtp ? 'Sending Test...' : 'Test SMTP'}
+                </button>
+              </form>
+            )}
+
+            {smtpTestFeedback && (
+              <div
+                role="alert"
+                className={`p-3 rounded-xl border flex items-start gap-2 text-xs ${
+                  smtpTestFeedback.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                {smtpTestFeedback.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                )}
+                <span className="break-words">{smtpTestFeedback.text}</span>
+              </div>
+            )}
+          </div>
+
           {/* Database Diagnostics */}
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-2 text-xs">
             <div className="flex items-center gap-2 font-bold text-slate-900 text-sm">
@@ -447,7 +765,7 @@ export const SettingsView: React.FC = () => {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 text-[11px]">
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
                 <span className="text-slate-400 block text-[10px] uppercase font-bold">Collections</span>
-                <span className="text-slate-900 font-bold">19 Mongoose Models</span>
+                <span className="text-slate-900 font-bold">20 Mongoose Models</span>
               </div>
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-medium">
                 <span className="text-slate-400 block text-[10px] uppercase font-bold">Data Isolation</span>
@@ -480,7 +798,7 @@ export const SettingsView: React.FC = () => {
                   </p>
                 </div>
               </div>
-              {user?.role === 'admin' && (
+              {canManageCompany && (
                 <button
                   onClick={() => setIsAddUserOpen(true)}
                   className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 shadow-xs transition-colors self-start sm:self-auto"
@@ -499,7 +817,7 @@ export const SettingsView: React.FC = () => {
                     <th className="py-3 px-4">Reporting Manager</th>
                     <th className="py-3 px-4">Department / Region</th>
                     <th className="py-3 px-4">Account Status</th>
-                    {user?.role === 'admin' && <th className="py-3 px-4 text-right">Admin Actions</th>}
+                    {canManageCompany && <th className="py-3 px-4 text-right">Admin Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -514,7 +832,7 @@ export const SettingsView: React.FC = () => {
                           {u.phone && <div className="text-slate-400 text-[10px]">{u.phone}</div>}
                         </td>
                         <td className="py-3 px-4">
-                          {user?.role === 'admin' ? (
+                          {canManageCompany ? (
                             <select
                               value={u.role}
                               onChange={(e) => handleChangeRole(u, e.target.value as UserRole)}
@@ -531,7 +849,7 @@ export const SettingsView: React.FC = () => {
                           )}
                         </td>
                         <td className="py-3 px-4">
-                          {user?.role === 'admin' && u.role !== 'admin' && u.role !== 'director' ? (
+                          {canManageCompany && u.role !== 'admin' && u.role !== 'director' ? (
                             <select
                               value={u.reportingManagerId ? String(u.reportingManagerId) : ''}
                               onChange={(e) => handleChangeReportingManager(u, e.target.value)}
@@ -566,9 +884,9 @@ export const SettingsView: React.FC = () => {
                             {u.isActive ? 'Active' : 'Deactivated'}
                           </span>
                         </td>
-                        {user?.role === 'admin' && (
+                        {canManageCompany && (
                           <td className="py-3 px-4 text-right">
-                            {u.id !== user.id && (
+                            {u.id !== user?.id && (
                               <button
                                 onClick={() => handleToggleUserStatus(u)}
                                 className={`text-xs px-2.5 py-1 rounded-lg font-medium transition-colors ${
@@ -593,7 +911,7 @@ export const SettingsView: React.FC = () => {
       )}
 
       {/* TAB 3: INTERACTIVE RBAC MATRIX (ADMIN ONLY) */}
-      {activeTab === 'rbac' && user?.role === 'admin' && (
+      {activeTab === 'rbac' && canManageCompany && (
         <div className="space-y-4">
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-3">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100">

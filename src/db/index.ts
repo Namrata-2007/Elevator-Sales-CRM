@@ -223,7 +223,7 @@ export function getDatabaseUnavailableMessage(): string {
       if (global._mongooseHasPlaceholderPassword) {
         return 'MongoDB Atlas authentication failed because MONGODB_URI still contains a placeholder password (like <db_password>). Replace it with your real Database Access password (without < or > brackets) in Settings > Secrets and restart the server.';
       }
-      return 'MongoDB Atlas authentication failed. In MongoDB Atlas -> Security -> Database Access, verify the username and password match MONGODB_URI (remove any < > brackets around the password, ensure the user has readWrite permissions, and update MONGODB_URI in Settings > Secrets).';
+      return 'MongoDB Atlas authentication failed. In MongoDB Atlas -> Security -> Database Access, verify the username, reset the user password if unsure (and click Update User), ensure the user has "Read and write to any database" permissions, then update MONGODB_URI in Settings > Secrets and restart.';
     case 'ip_whitelist_or_unreachable':
       return 'MongoDB Atlas cluster is unreachable. In MongoDB Atlas go to Security -> Network Access -> IP Access List, allow 0.0.0.0/0 (or your host outbound IP), and confirm your cluster is not paused. The server will retry automatically.';
     case 'connecting':
@@ -332,6 +332,19 @@ export async function getNextSequence(name: string): Promise<number> {
   ).lean<{ _id: string; seq: number }>();
 
   return counter.seq;
+}
+
+/**
+ * Ensures a counter is at least `minValue` (never moves backwards) so
+ * auto-generated IDs/codes recover cleanly from pre-seeded or imported records.
+ */
+export async function syncSequenceAtLeast(name: string, minValue: number): Promise<void> {
+  if (!Number.isFinite(minValue) || minValue <= 0) return;
+  await Counter.findByIdAndUpdate(
+    name,
+    { $max: { seq: Math.floor(minValue) } },
+    { upsert: true, setDefaultsOnInsert: true }
+  );
 }
 
 /**

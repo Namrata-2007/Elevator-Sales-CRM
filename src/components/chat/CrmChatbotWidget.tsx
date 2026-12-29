@@ -249,18 +249,18 @@ export const CrmChatbotWidget: React.FC<CrmChatbotWidgetProps> = ({
   };
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end print:hidden">
-      {/* Chat Popup Panel */}
-      <div
-        role="dialog"
-        aria-label="Elevator CRM Assistant"
-        aria-hidden={!isOpen}
-        className={`mb-3 w-80 sm:w-96 h-[500px] max-h-[calc(100vh-7rem)] rounded-2xl bg-white border border-slate-200 shadow-2xl shadow-slate-900/20 flex flex-col overflow-hidden origin-bottom-right transition-all duration-200 ease-out ${
-          isOpen
-            ? 'opacity-100 scale-100 translate-y-0 pointer-events-auto'
-            : 'opacity-0 scale-95 translate-y-3 pointer-events-none invisible'
-        }`}
-      >
+    <div
+      className={`fixed bottom-6 right-6 flex flex-col items-end pointer-events-none print:hidden ${
+        isOpen ? 'z-[70]' : 'z-40'
+      }`}
+    >
+      {/* Chat Popup Panel — only mounted when open so it never intercepts page clicks */}
+      {isOpen && (
+        <div
+          role="dialog"
+          aria-label="Elevator CRM Assistant"
+          className="mb-3 w-80 sm:w-96 h-[500px] max-h-[calc(100vh-7rem)] rounded-2xl bg-white border border-slate-200 shadow-2xl shadow-slate-900/20 flex flex-col overflow-hidden origin-bottom-right transition-all duration-200 ease-out pointer-events-auto"
+        >
         {/* Header */}
         <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between border-b border-slate-800 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -395,7 +395,8 @@ export const CrmChatbotWidget: React.FC<CrmChatbotWidgetProps> = ({
             <Send className="w-4 h-4" />
           </button>
         </form>
-      </div>
+        </div>
+      )}
 
       {/* Floating Launcher Button */}
       <button
@@ -403,7 +404,7 @@ export const CrmChatbotWidget: React.FC<CrmChatbotWidgetProps> = ({
         onClick={() => setIsOpen((prev) => !prev)}
         aria-label={isOpen ? 'Close CRM assistant' : 'Open CRM assistant'}
         aria-expanded={isOpen}
-        className="w-14 h-14 rounded-full bg-gradient-to-br from-blue-600 to-slate-900 text-white shadow-lg shadow-slate-900/30 hover:shadow-xl hover:scale-105 active:scale-95 transition-all duration-200 flex items-center justify-center ring-2 ring-white cursor-pointer"
+        className="pointer-events-auto w-14 h-14 rounded-full bg-gradient-to-br from-blue-600 to-slate-900 text-white shadow-lg shadow-slate-900/30 hover:shadow-xl hover:scale-105 active:scale-95 transition-all duration-200 flex items-center justify-center ring-2 ring-white cursor-pointer"
       >
         {isOpen ? <X className="w-6 h-6" /> : <Bot className="w-6 h-6" />}
       </button>

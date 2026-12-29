@@ -6,8 +6,10 @@ import {
   cleanDoc,
   escapeRegex,
   getNextSequence,
+  isDatabaseConnected,
   isDuplicateKeyError,
   parseNumericId,
+  syncSequenceAtLeast,
 } from '../db/index.ts';
 import {
   User,
@@ -25,6 +27,7 @@ import {
   UserActivityLog,
   SecurityEvent,
   ClientProject,
+  AmcContract,
 } from '../db/schema.ts';
 import {
   requireAuth,
@@ -46,6 +49,58 @@ import {
   sendProjectConfirmationEmail,
   sendProjectCompletionEmail,
 } from './email.ts';
+import {
+  getSmtpStatus,
+  getSmtpStatusAsync,
+  invalidateSmtpConfigCache,
+  isSmtpConfigured,
+  isValidEmailAddress,
+  normalizeSmtpPassword,
+  registerSmtpDbFallbackLoader,
+  sendAmcRenewalReminderEmail,
+  sendLeadAssignedEmail,
+  sendPasswordResetEmail,
+  sendQuotationNotificationEmail,
+  sendTestSmtpEmail,
+  sendWelcomeEmail,
+} from '../lib/mailer.ts';
+
+// Register MongoDB CompanySettings as fallback SMTP source when env vars are unset
+registerSmtpDbFallbackLoader(async () => {
+  if (!isDatabaseConnected()) return null;
+  const settings = await CompanySettings.findOne({})
+    .select({
+      smtpEnabled: 1,
+      smtpHost: 1,
+      smtpPort: 1,
+      smtpSecure: 1,
+      smtpUser: 1,
+      smtpPass: 1,
+      smtpFrom: 1,
+      _id: 0,
+    })
+    .lean();
+  if (!settings) return null;
+  return {
+    enabled: settings.smtpEnabled !== false,
+    host: settings.smtpHost,
+    port: settings.smtpPort,
+    secure: settings.smtpSecure,
+    user: settings.smtpUser,
+    pass: settings.smtpPass,
+    from: settings.smtpFrom,
+  };
+});
+
+function sanitizeCompanySettings(doc: any) {
+  if (!doc) return doc;
+  const plain = cleanDoc<Record<string, any>>(doc);
+  const { smtpPass, ...safe } = plain;
+  return {
+    ...safe,
+    hasSmtpPass: Boolean(smtpPass && String(smtpPass).trim()),
+  };
+}
 import {
   expireStaleSessions,
   recordLoginHistory,
@@ -230,8 +285,170 @@ function parseOptionalInt(val: unknown): number | null {
 
 function parseOptionalFloat(val: unknown): number | null {
   if (val === null || val === undefined || val === '') return null;
-  const n = typeof val === 'number' ? val : parseFloat(String(val));
+  const cleaned = typeof val === 'string' ? val.replace(/[,₹\s]|INR/gi, '') : val;
+  if (cleaned === '') return null;
+  const n = typeof cleaned === 'number' ? cleaned : parseFloat(String(cleaned));
   return Number.isFinite(n) ? n : null;
+}
+
+// Coerces empty strings, whitespace-only strings, null, or undefined to null
+const optionalNullableString = z.preprocess((val) => {
+  if (val === null || val === undefined) return null;
+  const trimmed = String(val).trim();
+  return trimmed === '' ? null : trimmed;
+}, z.string().max(1000).nullable());
+
+const optionalNullableEmail = z.preprocess((val) => {
+  if (val === null || val === undefined) return null;
+  const trimmed = String(val).trim();
+  return trimmed === '' ? null : trimmed;
+}, z.string().email('Please enter a valid email address or leave it blank.').nullable());
+
+const optionalNullableBudget = z.preprocess((val) => {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/[,₹\s]|INR/gi, '').trim();
+    if (cleaned === '') return null;
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return val;
+}, z.number().finite('Estimated budget must be a valid number.').min(0, 'Estimated budget cannot be negative.').nullable());
+
+const optionalPositiveInt = (fallback: number | null) =>
+  z.preprocess((val) => {
+    if (val === null || val === undefined || String(val).trim() === '') return fallback;
+    const n = typeof val === 'number' ? val : parseInt(String(val).trim(), 10);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  }, z.number().int().positive().nullable());
+
+const createLeadSchema = z.object({
+  customerName: z.preprocess(
+    (v) => (v === null || v === undefined ? '' : String(v).trim()),
+    z.string().min(1, 'Customer name is required.').max(200)
+  ),
+  companyName: optionalNullableString.optional().default(null),
+  contactPerson: optionalNullableString.optional().default(null),
+  mobileNumber: z.preprocess(
+    (v) => (v === null || v === undefined ? '' : String(v).trim()),
+    z
+      .string()
+      .min(6, 'A valid mobile number (at least 6 digits/characters) is required.')
+      .max(30)
+  ),
+  email: optionalNullableEmail.optional().default(null),
+  projectName: z.preprocess(
+    (v) => (v === null || v === undefined ? '' : String(v).trim()),
+    z.string().min(1, 'Project name is required.').max(250)
+  ),
+  projectLocation: optionalNullableString.optional().default(null),
+  address: optionalNullableString.optional().default(null),
+  leadSource: optionalNullableString.optional().default(null),
+  buildingType: optionalNullableString.optional().default(null),
+  elevatorType: optionalNullableString.optional().default(null),
+  numberOfFloors: optionalPositiveInt(4).optional().default(4),
+  floors: optionalPositiveInt(4).optional().default(null),
+  requiredLiftQty: optionalPositiveInt(1).optional().default(1),
+  estimatedBudget: optionalNullableBudget.optional().default(null),
+  expectedValue: optionalNullableBudget.optional().default(null),
+  assignedUserId: optionalPositiveInt(null).optional().default(null),
+  assignedTo: optionalPositiveInt(null).optional().default(null),
+  status: optionalNullableString.optional().default(null),
+  nextFollowUpDate: optionalNullableString.optional().default(null),
+  notes: optionalNullableString.optional().default(null),
+});
+
+function formatZodValidationError(error: z.ZodError): { message: string; details: string[] } {
+  const details = error.issues.map((issue) => {
+    const field = issue.path.length > 0 ? `${String(issue.path[0])}: ` : '';
+    return `${field}${issue.message}`;
+  });
+  return {
+    message: error.issues[0]?.message || 'Validation failed. Please check your input fields.',
+    details,
+  };
+}
+
+function extractTrailingNumber(code: string | null | undefined, prefix: string): number {
+  if (!code || typeof code !== 'string') return 0;
+  const match = code.match(new RegExp(`^${prefix}-(\\d+)$`, 'i'));
+  return match ? parseInt(match[1], 10) || 0 : 0;
+}
+
+async function getCompanyDisplayName(): Promise<string> {
+  try {
+    const s = await CompanySettings.findOne({}).select({ companyName: 1, _id: 0 }).lean();
+    return s?.companyName || 'Apex Elevators & Escalators Ltd.';
+  } catch {
+    return 'Apex Elevators & Escalators Ltd.';
+  }
+}
+
+async function notifyLeadAssignee(params: {
+  assigneeId: number | null | undefined;
+  lead: {
+    leadNumber: string;
+    customerName: string;
+    projectName: string;
+    projectLocation: string;
+    mobileNumber: string;
+    buildingType?: string;
+    requiredLiftQty?: number;
+  };
+  assignedByName?: string;
+}) {
+  if (!params.assigneeId) return;
+  try {
+    const assignee = await User.findOne({ id: params.assigneeId, isActive: true })
+      .select({ name: 1, email: 1, _id: 0 })
+      .lean();
+    if (!assignee || !isValidEmailAddress(assignee.email)) return;
+    const companyName = await getCompanyDisplayName();
+    await sendLeadAssignedEmail({
+      to: assignee.email,
+      assigneeName: assignee.name,
+      leadNumber: params.lead.leadNumber,
+      customerName: params.lead.customerName,
+      projectName: params.lead.projectName,
+      projectLocation: params.lead.projectLocation,
+      mobileNumber: params.lead.mobileNumber,
+      buildingType: params.lead.buildingType,
+      requiredLiftQty: params.lead.requiredLiftQty,
+      assignedByName: params.assignedByName,
+      companyName,
+    });
+  } catch (err) {
+    console.warn('Lead assignment email notification failed:', err);
+  }
+}
+
+async function syncLeadCountersAboveExisting(): Promise<void> {
+  const [maxIdDoc, maxCodeDoc] = await Promise.all([
+    Lead.findOne({}).sort({ id: -1 }).select({ id: 1, _id: 0 }).lean(),
+    Lead.findOne({ leadNumber: /^LD-\d+$/i }).sort({ leadNumber: -1 }).select({ leadNumber: 1, _id: 0 }).lean(),
+  ]);
+  const maxId = maxIdDoc?.id ?? 0;
+  const maxCode = extractTrailingNumber(maxCodeDoc?.leadNumber, 'LD');
+  await Promise.all([
+    syncSequenceAtLeast('leads', maxId),
+    syncSequenceAtLeast('code_leads', Math.max(maxId, maxCode)),
+  ]);
+}
+
+async function syncFollowUpCountersAboveExisting(): Promise<void> {
+  const [maxIdDoc, maxCodeDoc] = await Promise.all([
+    FollowUp.findOne({}).sort({ id: -1 }).select({ id: 1, _id: 0 }).lean(),
+    FollowUp.findOne({ followUpNumber: /^FLW-\d+$/i })
+      .sort({ followUpNumber: -1 })
+      .select({ followUpNumber: 1, _id: 0 })
+      .lean(),
+  ]);
+  const maxId = maxIdDoc?.id ?? 0;
+  const maxCode = extractTrailingNumber(maxCodeDoc?.followUpNumber, 'FLW');
+  await Promise.all([
+    syncSequenceAtLeast('follow_ups', maxId),
+    syncSequenceAtLeast('code_follow_ups', Math.max(maxId, maxCode)),
+  ]);
 }
 
 // ----------------------------------------------------
@@ -251,13 +468,14 @@ apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) =
 
 const PUBLIC_SIGNUP_DESIGNATIONS: Record<
   string,
-  { role: 'employee' | 'client'; department: string }
+  { role: 'executive' | 'customer'; department: string }
 > = {
-  'Sales Executive': { role: 'employee', department: 'Field Sales' },
-  'Field Sales Representative': { role: 'employee', department: 'Field Sales' },
-  'Business Development Executive': { role: 'employee', department: 'Business Development' },
-  'Company Employee': { role: 'employee', department: 'Operations' },
-  'Builder / Client / Customer': { role: 'client', department: 'Client Portal' },
+  'Sales Executive (Employee)': { role: 'executive', department: 'Field Sales' },
+  'Sales Executive': { role: 'executive', department: 'Field Sales' },
+  'Company Employee': { role: 'executive', department: 'Operations' },
+  'Field Sales Representative': { role: 'executive', department: 'Field Sales' },
+  'Business Development Executive': { role: 'executive', department: 'Business Development' },
+  'Builder / Client / Customer': { role: 'customer', department: 'Client Portal' },
 };
 
 const registerSchema = z
@@ -349,12 +567,18 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
       });
     }
 
-    // Security policy: ignore any privileged role passed in request body
+    // Bootstrap the very first account in an empty database as admin;
+    // all subsequent public self-registrations strictly receive non-privileged roles.
+    const existingUsersCount = await User.countDocuments({});
+    const isBootstrapAdmin = existingUsersCount === 0;
     const requestedDesignation =
-      designation && PUBLIC_SIGNUP_DESIGNATIONS[designation] ? designation : 'Sales Executive';
+      designation && PUBLIC_SIGNUP_DESIGNATIONS[designation]
+        ? designation
+        : 'Sales Executive (Employee)';
     const roleConfig = PUBLIC_SIGNUP_DESIGNATIONS[requestedDesignation];
-    const assignedRole = roleConfig.role;
-    const assignedDepartment = roleConfig.department;
+    const assignedRole: UserRole = isBootstrapAdmin ? 'admin' : roleConfig.role;
+    const assignedDepartment = isBootstrapAdmin ? 'Administration' : roleConfig.department;
+    const finalDesignation = isBootstrapAdmin ? 'System Admin' : requestedDesignation;
 
     const uid = `usr-${crypto.randomBytes(6).toString('hex')}`;
     const passwordHash = hashPassword(password);
@@ -367,7 +591,7 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
       email: cleanEmail,
       passwordHash,
       role: assignedRole,
-      designation: requestedDesignation,
+      designation: finalDesignation,
       phone: phone.trim(),
       department: assignedDepartment,
       region: 'Bengaluru HQ',
@@ -408,18 +632,20 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
       eventType: 'Register',
       moduleName: 'Authentication',
       pagePath: '/signup',
-      actionName: `Created new account (${requestedDesignation})`,
+      actionName: `Created new account (${finalDesignation})`,
       result: 'Success',
-      metadata: { role: assignedRole, designation: requestedDesignation, rememberMe: !!rememberMe },
+      metadata: { role: assignedRole, designation: finalDesignation, rememberMe: !!rememberMe },
     });
 
     await logSecurityEvent({
-      eventType: 'USER_REGISTERED',
+      eventType: isBootstrapAdmin ? 'BOOTSTRAP_ADMIN_REGISTERED' : 'USER_REGISTERED',
       email: cleanEmail,
       userId: created.id,
       ipAddress: ip,
       userAgent: ua,
-      details: `New user self-registered as non-privileged role '${assignedRole}' (${requestedDesignation})`,
+      details: isBootstrapAdmin
+        ? `First user bootstrapped as admin (${finalDesignation})`
+        : `New user self-registered as non-privileged role '${assignedRole}' (${finalDesignation})`,
     });
 
     await logAuditEvent({
@@ -434,6 +660,19 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
     });
 
     const permissions = await loadUserPermissions(created.role, created.customPermissions);
+
+    // Non-blocking welcome email (gracefully logs warning if SMTP is unconfigured)
+    getCompanyDisplayName()
+      .then((companyName) =>
+        sendWelcomeEmail({
+          to: created.email,
+          name: created.name,
+          role: created.role,
+          designation: finalDesignation,
+          companyName,
+        })
+      )
+      .catch(() => {});
 
     res.status(201).json({
       user: { ...sanitizeUser(created), permissions },
@@ -989,7 +1228,7 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
 
     const cleanEmail = email.trim().toLowerCase();
     const matchedUser = await User.findOne({ email: cleanEmail })
-      .select({ id: 1, email: 1, isActive: 1, _id: 0 })
+      .select({ id: 1, name: 1, email: 1, isActive: 1, _id: 0 })
       .lean();
 
     await logSecurityEvent({
@@ -1019,13 +1258,28 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
       attempts: 0,
     });
 
+    const smtpConfigured = isSmtpConfigured();
+    const companyName = await getCompanyDisplayName();
+    const emailResult = await sendPasswordResetEmail({
+      to: cleanEmail,
+      name: matchedUser.name,
+      code,
+      expiresMinutes: 10,
+      companyName,
+    });
+
     const isProduction = process.env.NODE_ENV === 'production';
+    const shouldExposePreviewCode = !isProduction && !emailResult.sent;
+
     res.json({
       success: true,
-      message: isProduction
-        ? 'If an active account matches that email address, a verification code has been sent.'
-        : 'Password reset verification code generated for this preview session (expires in 10 minutes).',
-      ...(isProduction ? {} : { verificationCode: code }),
+      emailSent: emailResult.sent,
+      message: emailResult.sent
+        ? 'A 6-digit password reset verification code has been sent to your email address (expires in 10 minutes).'
+        : isProduction || smtpConfigured
+          ? 'If an active account matches that email address, a verification code has been sent.'
+          : 'Password reset verification code generated for this preview session (expires in 10 minutes).',
+      ...(shouldExposePreviewCode ? { verificationCode: code } : {}),
     });
   } catch (error: any) {
     console.error('Forgot password error:', error);
@@ -1715,55 +1969,100 @@ apiRouter.post(
   requirePermission('leads.create'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const body = req.body;
-      if (!body.customerName || !body.mobileNumber || !body.projectName) {
-        return res
-          .status(400)
-          .json({ error: 'Customer name, mobile number, and project name are required' });
+      const parsed = createLeadSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        const formatted = formatZodValidationError(parsed.error);
+        return res.status(400).json({ error: formatted.message, details: formatted.details });
       }
 
-      const leadNumber = await generateCode('LD', 'leads');
-      const newId = await getNextSequence('leads');
+      const data = parsed.data;
+      const projectLocation = data.projectLocation || data.address || 'Bengaluru';
+      const leadSource =
+        data.leadSource || (req.user?.role === 'telecaller' ? 'Telecalling' : 'Website');
+      const buildingType = data.buildingType || data.elevatorType || 'Residential';
+      const estimatedBudget =
+        data.estimatedBudget !== null ? data.estimatedBudget : data.expectedValue ?? null;
+      const assignedUserId = data.assignedUserId ?? data.assignedTo ?? req.user?.id ?? null;
+      const status = data.status || 'New';
 
-      const newLeadDoc = await Lead.create({
-        id: newId,
-        leadNumber,
-        customerName: String(body.customerName).trim(),
-        companyName: body.companyName || null,
-        contactPerson: body.contactPerson || null,
-        mobileNumber: String(body.mobileNumber).trim(),
-        email: body.email || null,
-        projectName: String(body.projectName).trim(),
-        projectLocation: body.projectLocation || 'Bengaluru',
-        leadSource: body.leadSource || (req.user?.role === 'telecaller' ? 'Telecalling' : 'Website'),
-        buildingType: body.buildingType || 'Residential',
-        numberOfFloors: parseOptionalInt(body.numberOfFloors) ?? 4,
-        requiredLiftQty: parseOptionalInt(body.requiredLiftQty) ?? 1,
-        estimatedBudget: parseOptionalFloat(body.estimatedBudget),
-        assignedUserId: parseOptionalInt(body.assignedUserId) ?? req.user?.id ?? null,
-        status: body.status || 'New',
-        nextFollowUpDate: body.nextFollowUpDate || null,
-        notes: body.notes || null,
-        createdById: req.user?.id ?? null,
-      });
+      let newLeadDoc: any = null;
+      let lastCreateErr: any = null;
+
+      // Retry cleanly if counter sequence falls behind pre-seeded/imported leads
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const newId = await getNextSequence('leads');
+          const leadNumber = await generateCode('LD', 'leads');
+          newLeadDoc = await Lead.create({
+            id: newId,
+            leadNumber,
+            customerName: data.customerName,
+            companyName: data.companyName,
+            contactPerson: data.contactPerson,
+            mobileNumber: data.mobileNumber,
+            email: data.email,
+            projectName: data.projectName,
+            projectLocation,
+            leadSource,
+            buildingType,
+            numberOfFloors: data.floors ?? data.numberOfFloors ?? 4,
+            requiredLiftQty: data.requiredLiftQty ?? 1,
+            estimatedBudget,
+            assignedUserId,
+            status,
+            nextFollowUpDate: data.nextFollowUpDate,
+            notes: data.notes,
+            createdById: req.user?.id ?? null,
+          });
+          break;
+        } catch (err: any) {
+          lastCreateErr = err;
+          if (isDuplicateKeyError(err) && attempt < 2) {
+            await syncLeadCountersAboveExisting();
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!newLeadDoc) {
+        throw lastCreateErr || new Error('Failed to generate a unique lead record.');
+      }
+
       const newLead = cleanDoc(newLeadDoc);
 
-      if (body.nextFollowUpDate) {
-        const flwCode = await generateCode('FLW', 'follow_ups');
-        const flwId = await getNextSequence('follow_ups');
-        await FollowUp.create({
-          id: flwId,
-          followUpNumber: flwCode,
-          leadId: newLead.id,
-          customerName: newLead.customerName,
-          projectName: newLead.projectName,
-          assignedUserId: newLead.assignedUserId,
-          dueDate: body.nextFollowUpDate,
-          followUpNotes: `Initial follow-up for lead ${newLead.leadNumber}`,
-          nextAction: 'Call customer to understand elevator specifications',
-          status: 'Pending',
-          createdById: req.user?.id ?? null,
-        });
+      // Auto-create initial follow-up when a follow-up date is supplied; never fail the lead if this step warns
+      if (data.nextFollowUpDate) {
+        try {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              const flwCode = await generateCode('FLW', 'follow_ups');
+              const flwId = await getNextSequence('follow_ups');
+              await FollowUp.create({
+                id: flwId,
+                followUpNumber: flwCode,
+                leadId: newLead.id,
+                customerName: newLead.customerName,
+                projectName: newLead.projectName,
+                assignedUserId: newLead.assignedUserId,
+                dueDate: data.nextFollowUpDate,
+                followUpNotes: `Initial follow-up for lead ${newLead.leadNumber}`,
+                nextAction: 'Call customer to understand elevator specifications',
+                status: 'Pending',
+                createdById: req.user?.id ?? null,
+              });
+              break;
+            } catch (flwErr: any) {
+              if (isDuplicateKeyError(flwErr) && attempt < 2) {
+                await syncFollowUpCountersAboveExisting();
+                continue;
+              }
+              throw flwErr;
+            }
+          }
+        } catch (flwErr: any) {
+          console.warn('Auto follow-up creation skipped for lead', newLead.leadNumber, flwErr?.message);
+        }
       }
 
       await logAuditEvent({
@@ -1776,9 +2075,41 @@ apiRouter.post(
         details: `Created lead ${newLead.leadNumber} for ${newLead.customerName}`,
       });
 
-      res.status(201).json(newLead);
+      // Notify assigned user by email asynchronously (never blocks lead creation)
+      notifyLeadAssignee({
+        assigneeId: newLead.assignedUserId,
+        lead: {
+          leadNumber: newLeadDoc.leadNumber,
+          customerName: newLeadDoc.customerName,
+          projectName: newLeadDoc.projectName,
+          projectLocation: newLeadDoc.projectLocation,
+          mobileNumber: newLeadDoc.mobileNumber,
+          buildingType: newLeadDoc.buildingType,
+          requiredLiftQty: newLeadDoc.requiredLiftQty,
+        },
+        assignedByName: req.user?.name,
+      }).catch(() => {});
+
+      res.status(201).json({
+        ...newLead,
+        leadCode: newLeadDoc.leadNumber,
+        assignedTo: newLeadDoc.assignedUserId,
+        createdBy: newLeadDoc.createdById,
+      });
     } catch (error: any) {
       console.error('Create lead error:', error);
+      if (error?.name === 'ValidationError') {
+        const details = Object.values(error.errors || {}).map((e: any) => e.message);
+        return res.status(400).json({
+          error: details[0] || 'Lead validation failed.',
+          details,
+        });
+      }
+      if (isDuplicateKeyError(error)) {
+        return res.status(409).json({
+          error: 'A lead with the same unique ID or lead code already exists. Please retry.',
+        });
+      }
       res.status(500).json({ error: error.message || 'Failed to create lead' });
     }
   }
@@ -1793,12 +2124,12 @@ apiRouter.patch(
     try {
       const leadId = parseNumericId(req.params.id);
       if (!leadId) return res.status(400).json({ error: 'Invalid lead ID' });
-      const body = req.body;
+      const body = req.body || {};
 
       const lead = await Lead.findOne({ id: leadId }).lean();
       if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
-      if (req.user?.role === 'executive') {
+      if (req.user?.role === 'executive' || req.user?.role === 'employee') {
         if (lead.assignedUserId !== req.user.id && lead.createdById !== req.user.id) {
           return res
             .status(403)
@@ -1806,35 +2137,70 @@ apiRouter.patch(
         }
       }
 
-      if (body.assignedUserId && parseOptionalInt(body.assignedUserId) !== lead.assignedUserId) {
-        if (req.user?.role !== 'admin' && req.user?.role !== 'manager') {
+      const rawAssignee = body.assignedUserId !== undefined ? body.assignedUserId : body.assignedTo;
+      const nextAssignee = rawAssignee !== undefined ? parseOptionalInt(rawAssignee) : undefined;
+
+      if (nextAssignee !== undefined && nextAssignee !== lead.assignedUserId) {
+        if (!isOwnerRole(req.user?.role) && req.user?.role !== 'manager') {
           return res
             .status(403)
-            .json({ error: 'Only Sales Managers and Admins can assign leads' });
+            .json({ error: 'Only Sales Managers, Owners, and Admins can assign leads' });
         }
       }
 
       const updateFields: Record<string, any> = { updatedAt: new Date() };
-      if (body.customerName) updateFields.customerName = String(body.customerName).trim();
-      if (body.companyName !== undefined) updateFields.companyName = body.companyName;
-      if (body.contactPerson !== undefined) updateFields.contactPerson = body.contactPerson;
-      if (body.mobileNumber) updateFields.mobileNumber = String(body.mobileNumber).trim();
-      if (body.email !== undefined) updateFields.email = body.email;
-      if (body.projectName) updateFields.projectName = String(body.projectName).trim();
-      if (body.projectLocation) updateFields.projectLocation = body.projectLocation;
-      if (body.leadSource) updateFields.leadSource = body.leadSource;
-      if (body.buildingType) updateFields.buildingType = body.buildingType;
+      if (body.customerName !== undefined) {
+        const trimmed = String(body.customerName ?? '').trim();
+        if (!trimmed) return res.status(400).json({ error: 'Customer name cannot be empty.' });
+        updateFields.customerName = trimmed;
+      }
+      if (body.companyName !== undefined) {
+        updateFields.companyName = body.companyName ? String(body.companyName).trim() || null : null;
+      }
+      if (body.contactPerson !== undefined) {
+        updateFields.contactPerson = body.contactPerson ? String(body.contactPerson).trim() || null : null;
+      }
+      if (body.mobileNumber !== undefined) {
+        const trimmed = String(body.mobileNumber ?? '').trim();
+        if (!trimmed) return res.status(400).json({ error: 'Mobile number cannot be empty.' });
+        updateFields.mobileNumber = trimmed;
+      }
+      if (body.email !== undefined) {
+        const trimmedEmail = body.email ? String(body.email).trim() : '';
+        if (trimmedEmail && !isValidEmailAddress(trimmedEmail)) {
+          return res.status(400).json({ error: 'Please enter a valid email address or leave it blank.' });
+        }
+        updateFields.email = trimmedEmail || null;
+      }
+      if (body.projectName !== undefined) {
+        const trimmed = String(body.projectName ?? '').trim();
+        if (!trimmed) return res.status(400).json({ error: 'Project name cannot be empty.' });
+        updateFields.projectName = trimmed;
+      }
+      const rawLocation = body.projectLocation !== undefined ? body.projectLocation : body.address;
+      if (rawLocation !== undefined) {
+        updateFields.projectLocation = String(rawLocation ?? '').trim() || lead.projectLocation || 'Bengaluru';
+      }
+      if (body.leadSource) updateFields.leadSource = String(body.leadSource).trim();
+      const rawBuilding = body.buildingType !== undefined ? body.buildingType : body.elevatorType;
+      if (rawBuilding) updateFields.buildingType = String(rawBuilding).trim();
       if (body.numberOfFloors !== undefined)
-        updateFields.numberOfFloors = parseOptionalInt(body.numberOfFloors);
+        updateFields.numberOfFloors = parseOptionalInt(body.numberOfFloors) ?? 4;
       if (body.requiredLiftQty !== undefined)
         updateFields.requiredLiftQty = parseOptionalInt(body.requiredLiftQty) ?? 1;
-      if (body.estimatedBudget !== undefined)
-        updateFields.estimatedBudget = parseOptionalFloat(body.estimatedBudget);
-      if (body.assignedUserId !== undefined)
-        updateFields.assignedUserId = parseOptionalInt(body.assignedUserId);
-      if (body.status) updateFields.status = body.status;
-      if (body.nextFollowUpDate !== undefined) updateFields.nextFollowUpDate = body.nextFollowUpDate;
-      if (body.notes !== undefined) updateFields.notes = body.notes;
+      const rawBudget =
+        body.estimatedBudget !== undefined ? body.estimatedBudget : body.expectedValue;
+      if (rawBudget !== undefined) {
+        updateFields.estimatedBudget = parseOptionalFloat(rawBudget);
+      }
+      if (nextAssignee !== undefined) updateFields.assignedUserId = nextAssignee;
+      if (body.status) updateFields.status = String(body.status).trim();
+      if (body.nextFollowUpDate !== undefined) {
+        updateFields.nextFollowUpDate = body.nextFollowUpDate ? String(body.nextFollowUpDate).trim() || null : null;
+      }
+      if (body.notes !== undefined) {
+        updateFields.notes = body.notes ? String(body.notes).trim() || null : null;
+      }
 
       const updated = await Lead.findOneAndUpdate(
         { id: leadId },
@@ -1853,6 +2219,14 @@ apiRouter.patch(
         entityId: String(leadId),
         details: `Updated lead ${updated.leadNumber} (${updated.status})`,
       });
+
+      if (nextAssignee !== undefined && nextAssignee && nextAssignee !== lead.assignedUserId) {
+        notifyLeadAssignee({
+          assigneeId: nextAssignee,
+          lead: updated,
+          assignedByName: req.user?.name,
+        }).catch(() => {});
+      }
 
       res.json(cleanDoc(updated));
     } catch (error: any) {
@@ -2026,10 +2400,14 @@ apiRouter.post(
       } = req.body;
 
       const parsedLeadId = parseOptionalInt(leadId);
-      if (!parsedLeadId || !customerName || !mobileNumber || !callOutcome) {
+      const safeCustomerName = typeof customerName === 'string' ? customerName.trim() : '';
+      const safeMobile = typeof mobileNumber === 'string' ? mobileNumber.trim() : '';
+      const safeOutcome = typeof callOutcome === 'string' ? callOutcome.trim() : '';
+
+      if (!safeCustomerName || !safeMobile || !safeOutcome) {
         return res
           .status(400)
-          .json({ error: 'Lead ID, customer name, mobile, and call outcome are required' });
+          .json({ error: 'Customer name, mobile number, and call outcome are required.' });
       }
 
       const id = await getNextSequence('call_logs');
@@ -2037,34 +2415,40 @@ apiRouter.post(
         id,
         leadId: parsedLeadId,
         callerId: req.user?.id ?? null,
-        customerName,
-        mobileNumber,
-        callOutcome,
-        callDuration: callDuration || '2 mins',
-        discussionNotes: discussionNotes || null,
-        nextCallbackDate: nextCallbackDate || null,
+        customerName: safeCustomerName,
+        mobileNumber: safeMobile,
+        callOutcome: safeOutcome,
+        callDuration: callDuration ? String(callDuration).trim() : '2 mins',
+        discussionNotes:
+          discussionNotes && String(discussionNotes).trim()
+            ? String(discussionNotes).trim()
+            : null,
+        nextCallbackDate:
+          nextCallbackDate && String(nextCallbackDate).trim()
+            ? String(nextCallbackDate).trim()
+            : null,
       });
 
-      if (nextCallbackDate) {
+      if (nextCallbackDate && String(nextCallbackDate).trim()) {
         const flwCode = await generateCode('FLW', 'follow_ups');
         const flwId = await getNextSequence('follow_ups');
         await FollowUp.create({
           id: flwId,
           followUpNumber: flwCode,
           leadId: parsedLeadId,
-          customerName,
+          customerName: safeCustomerName,
           projectName: 'Telecalling Callback',
           assignedUserId: req.user?.id ?? null,
-          dueDate: nextCallbackDate,
+          dueDate: String(nextCallbackDate).trim(),
           dueTime: '11:00 AM',
-          followUpNotes: `Telecalling callback: ${callOutcome} - ${discussionNotes || ''}`,
+          followUpNotes: `Telecalling callback: ${safeOutcome} - ${discussionNotes || ''}`,
           nextAction: 'Customer requested follow-up call',
           status: 'Pending',
           createdById: req.user?.id ?? null,
         });
       }
 
-      if (callOutcome === 'Connected - Interested') {
+      if (parsedLeadId && safeOutcome === 'Connected - Interested') {
         await Lead.updateOne(
           { id: parsedLeadId },
           { $set: { status: 'Contacted', updatedAt: new Date() } }
@@ -2072,8 +2456,12 @@ apiRouter.post(
       }
 
       res.status(201).json(cleanDoc(created));
-    } catch {
-      res.status(500).json({ error: 'Failed to log call' });
+    } catch (error: any) {
+      if (isDuplicateKeyError(error)) {
+        return res.status(409).json({ error: 'A call log with this ID already exists. Please try again.' });
+      }
+      console.error('POST /api/calls error:', error);
+      res.status(500).json({ error: error?.message || 'Failed to log call' });
     }
   }
 );
@@ -2127,8 +2515,15 @@ apiRouter.post(
     try {
       const body = req.body;
       const parsedLeadId = parseOptionalInt(body.leadId);
-      if (!parsedLeadId || !body.visitDate) {
-        return res.status(400).json({ error: 'Related lead and visit date are required' });
+      const safeVisitDate = typeof body.visitDate === 'string' ? body.visitDate.trim() : '';
+      const safeProjectName = typeof body.projectName === 'string' ? body.projectName.trim() : '';
+      const safeSiteAddress = typeof body.siteAddress === 'string' ? body.siteAddress.trim() : '';
+
+      if (!safeVisitDate) {
+        return res.status(400).json({ error: 'Visit date is required.' });
+      }
+      if (!safeProjectName) {
+        return res.status(400).json({ error: 'Project name is required.' });
       }
 
       const visitNumber = await generateCode('VIS', 'site_visits');
@@ -2138,37 +2533,70 @@ apiRouter.post(
         id,
         visitNumber,
         leadId: parsedLeadId,
-        projectName: body.projectName || 'Site Project',
-        siteAddress: body.siteAddress || 'Site Address',
-        contactPerson: body.contactPerson || null,
-        contactPhone: body.contactPhone || null,
-        visitDate: body.visitDate,
-        visitTime: body.visitTime || '10:00 AM',
+        projectName: safeProjectName,
+        siteAddress: safeSiteAddress || 'Site Address TBD',
+        contactPerson:
+          body.contactPerson && String(body.contactPerson).trim()
+            ? String(body.contactPerson).trim()
+            : null,
+        contactPhone:
+          body.contactPhone && String(body.contactPhone).trim()
+            ? String(body.contactPhone).trim()
+            : null,
+        visitDate: safeVisitDate,
+        visitTime: body.visitTime && String(body.visitTime).trim() ? String(body.visitTime).trim() : '10:00 AM',
         assignedUserId: parseOptionalInt(body.assignedUserId) ?? req.user?.id ?? null,
-        visitPurpose: body.visitPurpose || 'Shaft Measurement & Hoistway Inspection',
-        buildingConstructionStatus: body.buildingConstructionStatus || 'RCC Structure Ready',
+        visitPurpose:
+          body.visitPurpose && String(body.visitPurpose).trim()
+            ? String(body.visitPurpose).trim()
+            : 'Shaft Measurement & Hoistway Inspection',
+        buildingConstructionStatus:
+          body.buildingConstructionStatus && String(body.buildingConstructionStatus).trim()
+            ? String(body.buildingConstructionStatus).trim()
+            : 'RCC Structure Ready',
         numberOfFloors: parseOptionalInt(body.numberOfFloors) ?? 4,
-        liftRequirements: body.liftRequirements || null,
-        discussionNotes: body.discussionNotes || null,
-        visitOutcome: body.visitOutcome || null,
-        nextAction: body.nextAction || null,
-        nextFollowUpDate: body.nextFollowUpDate || null,
+        liftRequirements:
+          body.liftRequirements && String(body.liftRequirements).trim()
+            ? String(body.liftRequirements).trim()
+            : null,
+        discussionNotes:
+          body.discussionNotes && String(body.discussionNotes).trim()
+            ? String(body.discussionNotes).trim()
+            : null,
+        visitOutcome:
+          body.visitOutcome && String(body.visitOutcome).trim()
+            ? String(body.visitOutcome).trim()
+            : null,
+        nextAction:
+          body.nextAction && String(body.nextAction).trim()
+            ? String(body.nextAction).trim()
+            : null,
+        nextFollowUpDate:
+          body.nextFollowUpDate && String(body.nextFollowUpDate).trim()
+            ? String(body.nextFollowUpDate).trim()
+            : null,
         status: body.status || 'Planned',
         createdById: req.user?.id ?? null,
       });
 
-      await Lead.updateOne(
-        { id: parsedLeadId },
-        {
-          $set: {
-            status: body.status === 'Completed' ? 'Site Visit Completed' : 'Meeting Scheduled',
-            updatedAt: new Date(),
-          },
-        }
-      );
+      if (parsedLeadId) {
+        await Lead.updateOne(
+          { id: parsedLeadId },
+          {
+            $set: {
+              status: body.status === 'Completed' ? 'Site Visit Completed' : 'Meeting Scheduled',
+              updatedAt: new Date(),
+            },
+          }
+        );
+      }
 
       res.status(201).json(cleanDoc(visit));
     } catch (error: any) {
+      if (isDuplicateKeyError(error)) {
+        return res.status(409).json({ error: 'Duplicate visit number generated. Please try again.' });
+      }
+      console.error('POST /api/site-visits error:', error);
       res.status(500).json({ error: error.message || 'Failed to schedule site visit' });
     }
   }
@@ -2294,8 +2722,11 @@ apiRouter.post(
     try {
       const body = req.body;
       const parsedLeadId = parseOptionalInt(body.leadId);
-      if (!parsedLeadId || !body.projectName) {
-        return res.status(400).json({ error: 'Lead ID and Project Name are required' });
+      const safeProjectName = typeof body.projectName === 'string' ? body.projectName.trim() : '';
+      const safeCustomerName = typeof body.customerName === 'string' ? body.customerName.trim() : '';
+
+      if (!safeProjectName) {
+        return res.status(400).json({ error: 'Project Name is required.' });
       }
 
       const enquiryNumber = await generateCode('ENQ', 'enquiries');
@@ -2306,10 +2737,13 @@ apiRouter.post(
         id,
         enquiryNumber,
         leadId: parsedLeadId,
-        projectName: body.projectName,
-        customerName: body.customerName || 'Customer',
-        mobileNumber: body.mobileNumber || null,
-        email: body.email || null,
+        projectName: safeProjectName,
+        customerName: safeCustomerName || 'Customer',
+        mobileNumber:
+          body.mobileNumber && String(body.mobileNumber).trim()
+            ? String(body.mobileNumber).trim()
+            : null,
+        email: body.email && String(body.email).trim() ? String(body.email).trim() : null,
         buildingType: body.buildingType || 'Commercial',
         buildingConfiguration: body.buildingConfiguration || 'G + 4 Floors',
         liftType: body.liftType || 'Passenger',
@@ -2328,30 +2762,48 @@ apiRouter.post(
         overheadClearance: body.overheadClearance || '4500 mm',
         powerSupply: body.powerSupply || '3 Phase 415V, 50Hz',
         interiorFinish: body.interiorFinish || 'Hairline Stainless Steel (SS 304)',
-        specialRequirements: body.specialRequirements || null,
-        technicalNotes: body.technicalNotes || null,
+        specialRequirements:
+          body.specialRequirements && String(body.specialRequirements).trim()
+            ? String(body.specialRequirements).trim()
+            : null,
+        technicalNotes:
+          body.technicalNotes && String(body.technicalNotes).trim()
+            ? String(body.technicalNotes).trim()
+            : null,
         expectedBudget: parseOptionalFloat(body.expectedBudget),
-        installationRequirements: body.installationRequirements || null,
+        installationRequirements:
+          body.installationRequirements && String(body.installationRequirements).trim()
+            ? String(body.installationRequirements).trim()
+            : null,
         civilWorkResponsibility: body.civilWorkResponsibility || 'Client',
         electricalWorkResponsibility: body.electricalWorkResponsibility || 'Client',
         expectedDeliveryTimeline: body.expectedDeliveryTimeline || '6-8 Weeks',
         paymentTerms:
           body.paymentTerms || '30% Advance, 60% Material Delivery, 10% Handover',
-        enquiryDate: body.enquiryDate || today,
-        expectedQuotationDate: body.expectedQuotationDate || null,
+        enquiryDate: body.enquiryDate && String(body.enquiryDate).trim() ? String(body.enquiryDate).trim() : today,
+        expectedQuotationDate:
+          body.expectedQuotationDate && String(body.expectedQuotationDate).trim()
+            ? String(body.expectedQuotationDate).trim()
+            : null,
         assignedEngineerId: parseOptionalInt(body.assignedEngineerId),
         technicalReviewStatus: body.technicalReviewStatus || 'Pending Review',
         status: body.status || 'Draft',
         createdById: req.user?.id ?? null,
       });
 
-      await Lead.updateOne(
-        { id: parsedLeadId },
-        { $set: { status: 'Enquiry Received', updatedAt: new Date() } }
-      );
+      if (parsedLeadId) {
+        await Lead.updateOne(
+          { id: parsedLeadId },
+          { $set: { status: 'Enquiry Received', updatedAt: new Date() } }
+        );
+      }
 
       res.status(201).json(cleanDoc(enq));
     } catch (error: any) {
+      if (isDuplicateKeyError(error)) {
+        return res.status(409).json({ error: 'Duplicate enquiry number generated. Please try again.' });
+      }
+      console.error('POST /api/enquiries error:', error);
       res.status(500).json({ error: error.message || 'Failed to save enquiry' });
     }
   }
@@ -2609,9 +3061,16 @@ apiRouter.post(
   async (req: AuthRequest, res: Response) => {
     try {
       const body = req.body;
+      const safeCustomerName =
+        typeof body.customerName === 'string' ? body.customerName.trim() : '';
+      const safeProjectName =
+        typeof body.projectName === 'string' ? body.projectName.trim() : '';
       const amount = parseOptionalFloat(body.quotationAmount);
-      if (!body.customerName || amount === null) {
-        return res.status(400).json({ error: 'Customer name and quotation amount are required' });
+      if (!safeCustomerName) {
+        return res.status(400).json({ error: 'Customer name is required.' });
+      }
+      if (amount === null || amount < 0) {
+        return res.status(400).json({ error: 'A valid non-negative quotation amount is required.' });
       }
 
       const quotationNumber = await generateCode('QT', 'quotations');
@@ -2624,20 +3083,32 @@ apiRouter.post(
         quotationNumber,
         enquiryId: parsedEnquiryId,
         leadId: parseOptionalInt(body.leadId),
-        customerName: body.customerName,
-        projectName: body.projectName || 'Project',
+        customerName: safeCustomerName,
+        projectName: safeProjectName || 'Project',
         numberOfLifts: parseOptionalInt(body.numberOfLifts) ?? 1,
         quotationAmount: amount,
         currency: body.currency || 'INR',
-        quotationDate: body.quotationDate || today,
-        submissionDate: body.submissionDate || today,
-        validUntil: body.validUntil || null,
+        quotationDate:
+          body.quotationDate && String(body.quotationDate).trim()
+            ? String(body.quotationDate).trim()
+            : today,
+        submissionDate:
+          body.submissionDate && String(body.submissionDate).trim()
+            ? String(body.submissionDate).trim()
+            : today,
+        validUntil:
+          body.validUntil && String(body.validUntil).trim()
+            ? String(body.validUntil).trim()
+            : null,
         revisionNumber: 1,
         assignedUserId: parseOptionalInt(body.assignedUserId) ?? req.user?.id ?? null,
         assignedCommercialId: req.user?.role === 'commercial' ? req.user.id : null,
         status: body.status || 'Draft',
-        notes: body.notes || null,
-        customerFeedback: body.customerFeedback || null,
+        notes: body.notes && String(body.notes).trim() ? String(body.notes).trim() : null,
+        customerFeedback:
+          body.customerFeedback && String(body.customerFeedback).trim()
+            ? String(body.customerFeedback).trim()
+            : null,
         createdById: req.user?.id ?? null,
       });
 
@@ -2668,8 +3139,34 @@ apiRouter.post(
         details: `Generated quotation ${quoteDoc.quotationNumber} of ${quoteDoc.quotationAmount} INR`,
       });
 
+      // Non-blocking quotation notification email to assigned staff / client email on lead
+      (async () => {
+        const companyName = await getCompanyDisplayName();
+        const linkedLead = quoteDoc.leadId
+          ? await Lead.findOne({ id: quoteDoc.leadId }).select({ email: 1, customerName: 1, _id: 0 }).lean()
+          : null;
+        if (linkedLead?.email && isValidEmailAddress(linkedLead.email)) {
+          await sendQuotationNotificationEmail({
+            to: linkedLead.email,
+            recipientName: quoteDoc.customerName,
+            quotationNumber: quoteDoc.quotationNumber,
+            customerName: quoteDoc.customerName,
+            projectName: quoteDoc.projectName,
+            amount: quoteDoc.quotationAmount,
+            currency: quoteDoc.currency,
+            status: quoteDoc.status,
+            actionLabel: 'Quotation Generated',
+            companyName,
+          });
+        }
+      })().catch(() => {});
+
       res.status(201).json(cleanDoc(quoteDoc));
     } catch (error: any) {
+      if (isDuplicateKeyError(error)) {
+        return res.status(409).json({ error: 'Duplicate quotation number generated. Please try again.' });
+      }
+      console.error('POST /api/quotations error:', error);
       res.status(500).json({ error: error.message || 'Failed to create quotation' });
     }
   }
@@ -2711,6 +3208,28 @@ apiRouter.post(
         entityId: String(qId),
         details: `Quotation ${updated.quotationNumber} approved by ${req.user?.name} (${req.user?.role})`,
       });
+
+      // Non-blocking approval notification email
+      (async () => {
+        if (!updated.assignedUserId) return;
+        const assignee = await User.findOne({ id: updated.assignedUserId, isActive: true })
+          .select({ name: 1, email: 1, _id: 0 })
+          .lean();
+        if (!assignee || !isValidEmailAddress(assignee.email)) return;
+        const companyName = await getCompanyDisplayName();
+        await sendQuotationNotificationEmail({
+          to: assignee.email,
+          recipientName: assignee.name,
+          quotationNumber: updated.quotationNumber,
+          customerName: updated.customerName,
+          projectName: updated.projectName,
+          amount: updated.quotationAmount,
+          currency: updated.currency,
+          status: 'Approved',
+          actionLabel: 'Quotation Approved',
+          companyName,
+        });
+      })().catch(() => {});
 
       res.json(cleanDoc(updated));
     } catch {
@@ -2888,10 +3407,14 @@ apiRouter.get('/follow-ups', requireAuth, requireStaff, async (req: AuthRequest,
 apiRouter.post('/follow-ups', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
     const body = req.body;
-    if (!body.customerName || !body.dueDate || !body.followUpNotes) {
+    const safeCustomerName = typeof body.customerName === 'string' ? body.customerName.trim() : '';
+    const safeDueDate = typeof body.dueDate === 'string' ? body.dueDate.trim() : '';
+    const safeNotes = typeof body.followUpNotes === 'string' ? body.followUpNotes.trim() : '';
+
+    if (!safeCustomerName || !safeDueDate || !safeNotes) {
       return res
         .status(400)
-        .json({ error: 'Customer name, due date, and notes are required' });
+        .json({ error: 'Customer name, due date, and follow-up notes are required.' });
     }
 
     const followUpNumber = await generateCode('FLW', 'follow_ups');
@@ -2902,20 +3425,28 @@ apiRouter.post('/follow-ups', requireAuth, requireStaff, async (req: AuthRequest
       followUpNumber,
       leadId: parseOptionalInt(body.leadId),
       quotationId: parseOptionalInt(body.quotationId),
-      customerName: body.customerName,
-      projectName: body.projectName || 'Project',
+      customerName: safeCustomerName,
+      projectName:
+        body.projectName && String(body.projectName).trim()
+          ? String(body.projectName).trim()
+          : 'Direct Follow-up',
       assignedUserId: parseOptionalInt(body.assignedUserId) ?? req.user?.id ?? null,
-      dueDate: body.dueDate,
-      dueTime: body.dueTime || '11:00 AM',
-      followUpNotes: body.followUpNotes,
-      nextAction: body.nextAction || null,
+      dueDate: safeDueDate,
+      dueTime: body.dueTime && String(body.dueTime).trim() ? String(body.dueTime).trim() : '11:00 AM',
+      followUpNotes: safeNotes,
+      nextAction:
+        body.nextAction && String(body.nextAction).trim() ? String(body.nextAction).trim() : null,
       status: 'Pending',
       createdById: req.user?.id ?? null,
     });
 
     res.status(201).json(cleanDoc(flw));
-  } catch {
-    res.status(500).json({ error: 'Failed to schedule follow-up' });
+  } catch (error: any) {
+    if (isDuplicateKeyError(error)) {
+      return res.status(409).json({ error: 'Duplicate follow-up number generated. Please try again.' });
+    }
+    console.error('POST /api/follow-ups error:', error);
+    res.status(500).json({ error: error?.message || 'Failed to schedule follow-up' });
   }
 });
 
@@ -3228,7 +3759,7 @@ apiRouter.get('/settings', requireAuth, requireStaff, async (_req: AuthRequest, 
   try {
     const doc = await CompanySettings.findOne({}).lean();
     if (doc) {
-      res.json(cleanDoc(doc));
+      res.json(sanitizeCompanySettings(doc));
     } else {
       res.json({
         companyName: 'Apex Elevators & Escalators Ltd.',
@@ -3295,9 +3826,187 @@ apiRouter.patch(
         details: 'Updated company settings & portal flags',
       });
 
-      res.json(cleanDoc(updated));
+      res.json(sanitizeCompanySettings(updated));
     } catch {
       res.status(500).json({ error: 'Failed to update company settings' });
+    }
+  }
+);
+
+// GET /api/settings/smtp-status — safe non-secret SMTP status summary for staff
+apiRouter.get(
+  '/settings/smtp-status',
+  requireAuth,
+  requireStaff,
+  async (_req: AuthRequest, res: Response) => {
+    const status = await getSmtpStatusAsync();
+    res.json(status);
+  }
+);
+
+const smtpSettingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  host: z.string().trim().max(255).optional(),
+  port: z.preprocess((v) => {
+    if (v === '' || v === null || v === undefined) return 587;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.floor(n) : NaN;
+  }, z.number().int().min(1, 'SMTP port must be between 1 and 65535.').max(65535, 'SMTP port must be between 1 and 65535.')),
+  user: z.string().trim().max(255).optional(),
+  pass: z.string().max(255).optional(),
+  from: z.string().trim().max(255).optional(),
+  clearPassword: z.boolean().optional(),
+});
+
+// PATCH /api/settings/smtp — Owner / Admin saves fallback SMTP settings in MongoDB
+apiRouter.patch(
+  '/settings/smtp',
+  requireAuth,
+  requireOwner,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const parsed = smtpSettingsSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({
+          success: false,
+          error: parsed.error.issues[0]?.message || 'Invalid SMTP settings.',
+        });
+      }
+
+      const existing = await CompanySettings.findOne({}).lean();
+      const port = parsed.data.port || 587;
+      const host = parsed.data.host?.trim() || 'smtp.gmail.com';
+      const user = parsed.data.user?.trim() || null;
+      const from = parsed.data.from?.trim() || user || null;
+      const normalizedPass = parsed.data.pass ? normalizeSmtpPassword(parsed.data.pass) : '';
+
+      const updateFields: Record<string, any> = {
+        smtpEnabled: parsed.data.enabled !== false,
+        smtpHost: host,
+        smtpPort: port,
+        smtpSecure: port === 465,
+        smtpUser: user,
+        smtpFrom: from,
+        updatedAt: new Date(),
+      };
+
+      if (parsed.data.clearPassword) {
+        updateFields.smtpPass = null;
+      } else if (normalizedPass) {
+        // Only overwrite saved password when admin provides a new one
+        updateFields.smtpPass = normalizedPass;
+      }
+
+      if (existing) {
+        await CompanySettings.updateOne({ id: existing.id }, { $set: updateFields });
+      } else {
+        const id = await getNextSequence('company_settings');
+        await CompanySettings.create({
+          id,
+          companyName: 'Apex Elevators & Escalators Ltd.',
+          currency: 'INR',
+          customerPortalEnabled: true,
+          ...updateFields,
+        });
+      }
+
+      invalidateSmtpConfigCache();
+      const status = await getSmtpStatusAsync();
+
+      await logAuditEvent({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        userRole: req.user!.role,
+        action: 'UPDATE_SMTP_SETTINGS',
+        entityType: 'SETTINGS',
+        details: `Updated SMTP settings (host=${host}, port=${port}, enabled=${updateFields.smtpEnabled}, hasPassword=${status.hasPassword})`,
+      });
+
+      res.json({
+        success: true,
+        message: 'SMTP settings saved successfully.',
+        status,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to save SMTP settings.',
+      });
+    }
+  }
+);
+
+// POST /api/settings/test-smtp — Owner / Admin only test email trigger
+apiRouter.post(
+  '/settings/test-smtp',
+  requireAuth,
+  requireOwner,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const status = await getSmtpStatusAsync();
+      const requestedTo =
+        typeof req.body?.toEmail === 'string' && req.body.toEmail.trim()
+          ? req.body.toEmail.trim()
+          : req.user!.email;
+
+      if (!isValidEmailAddress(requestedTo)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please enter a valid recipient email address.',
+          status,
+        });
+      }
+
+      if (!status.configured) {
+        return res.status(400).json({
+          success: false,
+          error: status.enabled
+            ? 'SMTP is not configured yet. Save SMTP Host, Port, User, and App Password below (or set SMTP_USER / SMTP_PASS in Settings > Secrets) and try again.'
+            : 'Email sending is currently disabled. Enable SMTP in Company Settings or set EMAIL_ENABLED=true.',
+          status,
+        });
+      }
+
+      const companyName = await getCompanyDisplayName();
+      const result = await sendTestSmtpEmail({
+        to: requestedTo,
+        requestedByName: req.user!.name,
+        companyName,
+      });
+
+      await logAuditEvent({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        userRole: req.user!.role,
+        action: 'TEST_SMTP',
+        entityType: 'SETTINGS',
+        details: result.sent
+          ? `SMTP test email delivered to ${requestedTo} via ${status.host}:${status.port} (${status.source})`
+          : `SMTP test email failed for ${requestedTo}: ${result.reason}`,
+      });
+
+      if (!result.sent) {
+        return res.status(502).json({
+          success: false,
+          error:
+            result.reason ||
+            'SMTP delivery failed. Verify your SMTP host, port, username, and App Password.',
+          status,
+        });
+      }
+
+      res.json({
+        success: true,
+        message: `Test email sent successfully to ${requestedTo} (via ${status.host}:${status.port}).`,
+        messageId: result.messageId,
+        status,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Unable to execute SMTP test.',
+        status: await getSmtpStatusAsync(),
+      });
     }
   }
 );
@@ -3604,6 +4313,7 @@ async function getCompanyHeaderForEmail() {
 apiRouter.get('/public/company', async (_req: Request, res: Response) => {
   try {
     const info = await getCompanyHeaderForEmail();
+    const smtpStatus = await getSmtpStatusAsync();
     res.json({
       companyName: info.companyName,
       tagline: info.tagline,
@@ -3612,7 +4322,7 @@ apiRouter.get('/public/company', async (_req: Request, res: Response) => {
       contactPhone: info.phone,
       taxId: info.taxId,
       currency: info.currency,
-      emailConfigured: isEmailConfigured(),
+      emailConfigured: smtpStatus.configured,
     });
   } catch {
     res.status(500).json({ error: 'Failed to load company info' });
@@ -4144,32 +4854,36 @@ Core Modules & Features:
 - Technical Enquiries: Capture detailed elevator specifications (passenger, goods, hospital, residential, commercial, industrial), stops/floors, capacity, speed, door type, machine room type, and hand off directly to create a quotation.
 - Quotations & Revisions: Generate structured elevator quotations from technical enquiries, track pricing/terms, manage multiple quotation revisions with full version history, submit for manager approval, and track won/lost bids.
 - Client Projects: Internal staff view to manage elevator requirement submissions submitted via the Client Portal, update project status, assign teams, and trigger confirmation/completion emails (logged safely to console when SMTP email is disabled).
+- AMC & Service Renewals (Annual Maintenance Contracts): Track post-installation maintenance agreements with unique codes (e.g., AMC-00001), elevator details, GST & payment tracking, automated preventive maintenance visit schedules (Monthly, Bi-Monthly, or Quarterly), automatic 30-day Expiring Soon renewal alerts, Expired flagging, printable AMC certificates/receipts, and one-click renewals.
+  - Comprehensive AMC: Covers preventive maintenance visits, labor, breakdowns, and replacement of covered spare parts/components.
+  - Non-Comprehensive AMC: Covers scheduled preventive maintenance inspections, lubrication, adjustments, and labor; replacement spare parts are billed separately.
 - Follow-ups: Schedule and track pending, overdue, and completed customer follow-ups with notification bell reminders in the top header.
 - Call Records (Call Logs): Log outbound and inbound calls, outcomes, notes, and quickly convert promising calls into leads.
 - Reports & CSV Exports: Generate sales, pipeline, lead-source, and team performance reports with CSV export support.
 - Sales & Visitor Analytics (Owner/Admin): Monitor website visitor tracking (guest vs registered, device/browser/OS, referrals, total visits), page visit timestamps and time spent, and CRM engagement trends.
 - Activity Monitoring & Audit Logs: Track user login/logout history, active sessions, security events (failed logins/lockouts/password resets), and detailed audit logs for record creation, updates, deletions, and report exports.
 - Owner Admin Panel & Settings / RBAC Matrix (Owner/Admin): Manage company employee accounts, reset employee passwords securely, inspect role permissions, configure company profile settings, and monitor database health.
-- Client / Customer Portal: Dedicated, isolated portal where clients can submit new elevator project requirements, track only their own project status, and print formatted project receipts.
+- Client / Customer Portal: Dedicated, isolated portal where clients can submit new elevator project requirements, track only their own project status, view their building's AMC contracts & service schedules, and print formatted receipts.
 
 User Roles & Permissions:
-- Owner / Admin (Super Admin): Full access across all CRM modules, Owner Admin Panel, Employee Account management, Visitor Analytics, Audit Logs, Monitoring, and Settings & RBAC Matrix.
-- Director: Executive pipeline oversight, reporting, Activity Monitoring, and Audit Logs.
-- Sales Manager: Team oversight, lead assignment, quotation reviews/approvals, reports, and Activity Monitoring.
-- Sales Executive / Field Sales Representative: Manage field leads, schedule site visits, record measurements, submit enquiries, and prepare quotations.
-- Business Development Executive / Company Employee: Access internal CRM workflows including Leads, Quotations, Client Projects, Follow-ups, and Calls (no Owner Admin/Settings access).
+- Owner / Admin (Super Admin): Full access across all CRM modules, AMC management (including delete), Owner Admin Panel, Employee Account management, Visitor Analytics, Audit Logs, Monitoring, and Settings & RBAC Matrix.
+- Director: Executive pipeline oversight, AMC & Renewals, reporting, Activity Monitoring, and Audit Logs.
+- Sales Manager: Team oversight, lead assignment, quotation reviews/approvals, AMC management (including delete), reports, and Activity Monitoring.
+- Sales Executive / Field Sales Representative: Manage field leads, schedule site visits, record measurements, submit enquiries, prepare quotations, and create/renew AMC contracts.
+- Business Development Executive / Company Employee: Access internal CRM workflows including Leads, Quotations, Client Projects, AMC & Renewals, Follow-ups, and Calls (no Owner Admin/Settings access).
 - Telecaller (Telecalling Executive): Manage outbound/inbound Call Records, qualify prospects, and capture new leads.
-- Site / Technical Engineer: Conduct site visits, record hoistway/shaft specifications, and review technical enquiries.
-- Commercial Executive: Handle commercial bids, pricing negotiations, and quotation revisions.
-- Client / Customer Portal: Strictly isolated to the Client Portal only — can submit elevator requirements and view/print their own project status and receipts; cannot access any internal CRM, employee, lead, or owner pages.
+- Site / Technical Engineer: Conduct site visits, record hoistway/shaft specifications, review technical enquiries, and log completed AMC preventive maintenance visits.
+- Commercial Executive: Handle commercial bids, pricing negotiations, quotation revisions, and AMC contracts/payments.
+- Client / Customer Portal: Strictly isolated to the Client Portal only — can submit elevator requirements, view/print their own project receipts, and view their own building's AMC contracts and maintenance visit schedule; cannot access internal CRM pages.
 
 Step-by-Step Workflows:
 - Sign Up & Log In: Use email & password or "Continue with Google". Click "Create an Account" on the Login page to register with Full Name, Email, Phone, Password (min 8 chars, upper, lower, number), Confirm Password, and Role. Use "Forgot Password" to recover access.
 - Capture & Qualify a Lead: Open Leads Management (or top Quick Action + New Lead) -> enter customer, project, location, building type, and source -> duplicate check alerts if already present -> save and assign -> update status as the deal progresses.
 - Schedule & Log a Site Visit: Open Site Visits -> click Schedule Visit -> pick the lead, date/time, and assignee -> complete the visit with hoistway/site notes and mark completed.
 - Create & Revise a Quotation: Open Technical Enquiries -> open or create an enquiry -> click Create Quotation to prefill specs -> enter pricing/terms and save -> use Revisions inside Quotations to create updated versions without losing prior quotes.
+- Create, Manage & Renew an AMC Contract: Open AMC & Renewals -> click New AMC Contract (or click "Create AMC Contract" directly on any Order Won quotation) -> select Comprehensive or Non-Comprehensive, start/end dates, service frequency (Monthly, Bi-Monthly, Quarterly), and annual value (18% GST calculates automatically) -> the system auto-generates maintenance visits. Log completed visits from the table or Contract Details modal. When a contract is Expiring Soon (within 30 days) or Expired, click "Renew AMC" for one-click renewal into a fresh 1-year contract starting the day after the previous end date.
 - Track Follow-ups & Call Logs: Use Follow-ups to schedule reminders (urgent ones appear in the header bell icon) and Call Records to log call outcomes and convert calls to leads.
-- Client Requirement & Receipt: Sign in as a Client -> submit project requirements in Client Portal -> view your project tracker and click Print Receipt for a clean printable summary.
+- Client Requirement & Receipt: Sign in as a Client -> submit project requirements in Client Portal -> view your project tracker or AMC & Renewals tab -> click Print Receipt for a clean printable summary.
 - Export Analytics & Reports: Open Reports & Analytics (or Visitor Analytics for Owners) -> filter by date/criteria -> export data as CSV.
 
 Response Style Guidelines:
@@ -4369,3 +5083,756 @@ export async function handleChatRequest(req: Request, res: Response): Promise<vo
 }
 
 apiRouter.post('/chat', handleChatRequest);
+
+// ============================================================
+// AMC & SERVICE RENEWAL MANAGEMENT (/api/amc)
+// ============================================================
+
+const AMC_EXPIRING_SOON_DAYS = 30;
+const AMC_DEFAULT_GST_RATE = 18;
+
+const amcElevatorSchema = z.object({
+  units: z.coerce.number().int().min(1).max(200).default(1),
+  elevatorType: z.string().trim().min(1).max(80).default('Passenger'),
+  floors: z.coerce.number().int().min(1).max(200).default(5),
+  capacity: z.string().trim().min(1).max(80).default('8 Passengers / 544 kg'),
+});
+
+const amcServiceVisitInputSchema = z.object({
+  visitDate: z.string().trim().min(8).max(30),
+  status: z.enum(['Scheduled', 'Completed', 'Missed']).default('Scheduled'),
+  technicianName: z.string().trim().max(120).optional().nullable(),
+  remarks: z.string().trim().max(1000).optional().nullable(),
+});
+
+const optionalNullablePositiveInt = z.preprocess((val) => {
+  if (val === null || val === undefined) return null;
+  const trimmed = String(val).trim();
+  if (trimmed === '') return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+}, z.number().int().positive().nullable());
+
+const createAmcSchema = z.object({
+  clientName: z.string().trim().min(2, 'Client name is required.').max(150),
+  buildingName: z.string().trim().min(2, 'Building name is required.').max(150),
+  siteAddress: z.string().trim().min(3, 'Site address is required.').max(300),
+  contactPerson: z.string().trim().min(2, 'Contact person is required.').max(120),
+  phone: z.string().trim().min(6, 'Valid phone number is required.').max(40),
+  email: z.string().trim().email('Valid email address is required.').max(160),
+  leadId: optionalNullablePositiveInt.optional(),
+  quotationId: optionalNullablePositiveInt.optional(),
+  elevatorDetails: amcElevatorSchema.default({
+    units: 1,
+    elevatorType: 'Passenger',
+    floors: 5,
+    capacity: '8 Passengers / 544 kg',
+  }),
+  contractType: z.enum(['Comprehensive', 'Non-Comprehensive']).default('Comprehensive'),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Start date must be YYYY-MM-DD.'),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'End date must be YYYY-MM-DD.'),
+  serviceFrequency: z.enum(['Monthly', 'Bi-Monthly', 'Quarterly']).default('Monthly'),
+  annualValue: z.coerce.number().min(0, 'Annual value must be non-negative.'),
+  gstRate: z.coerce.number().min(0).max(50).optional(),
+  paymentStatus: z
+    .enum(['Paid', 'Pending', 'Partially Paid', 'Overdue'])
+    .default('Pending'),
+  assignedEngineerId: optionalNullablePositiveInt.optional(),
+  assignedExecutiveId: optionalNullablePositiveInt.optional(),
+  notes: optionalNullableString.optional(),
+});
+
+const updateAmcSchema = z.object({
+  clientName: z.string().trim().min(2).max(150).optional(),
+  buildingName: z.string().trim().min(2).max(150).optional(),
+  siteAddress: z.string().trim().min(3).max(300).optional(),
+  contactPerson: z.string().trim().min(2).max(120).optional(),
+  phone: z.string().trim().min(6).max(40).optional(),
+  email: z.string().trim().email().max(160).optional(),
+  leadId: optionalNullablePositiveInt.optional(),
+  quotationId: optionalNullablePositiveInt.optional(),
+  elevatorDetails: amcElevatorSchema.optional(),
+  contractType: z.enum(['Comprehensive', 'Non-Comprehensive']).optional(),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  serviceFrequency: z.enum(['Monthly', 'Bi-Monthly', 'Quarterly']).optional(),
+  annualValue: z.coerce.number().min(0).optional(),
+  gstRate: z.coerce.number().min(0).max(50).optional(),
+  paymentStatus: z.enum(['Paid', 'Pending', 'Partially Paid', 'Overdue']).optional(),
+  status: z.enum(['Active', 'Expiring Soon', 'Expired', 'Renewed', 'Cancelled']).optional(),
+  assignedEngineerId: optionalNullablePositiveInt.optional(),
+  assignedExecutiveId: optionalNullablePositiveInt.optional(),
+  scheduledServices: z.array(amcServiceVisitInputSchema).max(60).optional(),
+  notes: optionalNullableString.optional(),
+});
+
+const renewAmcSchema = z.object({
+  annualValue: z.coerce.number().min(0).optional(),
+  contractType: z.enum(['Comprehensive', 'Non-Comprehensive']).optional(),
+  serviceFrequency: z.enum(['Monthly', 'Bi-Monthly', 'Quarterly']).optional(),
+  gstRate: z.coerce.number().min(0).max(50).optional(),
+  notes: z.string().trim().max(2000).optional().nullable(),
+});
+
+function formatIsoDate(date: Date): string {
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(date.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function parseIsoDateUtc(dateStr: string): Date {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+}
+
+function addMonthsUtc(date: Date, months: number): Date {
+  const target = new Date(date.getTime());
+  const originalDay = target.getUTCDate();
+  target.setUTCDate(1);
+  target.setUTCMonth(target.getUTCMonth() + months);
+  const lastDayOfMonth = new Date(
+    Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)
+  ).getUTCDate();
+  target.setUTCDate(Math.min(originalDay, lastDayOfMonth));
+  return target;
+}
+
+function computeAmcStatus(
+  endDate: string,
+  currentStatus?: string
+): 'Active' | 'Expiring Soon' | 'Expired' | 'Renewed' | 'Cancelled' {
+  if (currentStatus === 'Renewed' || currentStatus === 'Cancelled') {
+    return currentStatus;
+  }
+  const today = new Date();
+  const todayUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+  const endUtc = parseIsoDateUtc(endDate).getTime();
+  const diffDays = Math.floor((endUtc - todayUtc) / (1000 * 60 * 60 * 24));
+
+  if (diffDays < 0) return 'Expired';
+  if (diffDays <= AMC_EXPIRING_SOON_DAYS) return 'Expiring Soon';
+  return 'Active';
+}
+
+function calculateAmcAmounts(annualValue: number, gstRate: number = AMC_DEFAULT_GST_RATE) {
+  const cleanAnnual = Math.round(annualValue * 100) / 100;
+  const gstAmount = Math.round(((cleanAnnual * gstRate) / 100) * 100) / 100;
+  const totalAmount = Math.round((cleanAnnual + gstAmount) * 100) / 100;
+  return { annualValue: cleanAnnual, gstAmount, totalAmount };
+}
+
+function generateScheduledServices(
+  startDate: string,
+  endDate: string,
+  frequency: 'Monthly' | 'Bi-Monthly' | 'Quarterly',
+  technicianName?: string | null
+) {
+  const stepMonths = frequency === 'Monthly' ? 1 : frequency === 'Bi-Monthly' ? 2 : 3;
+  const start = parseIsoDateUtc(startDate);
+  const end = parseIsoDateUtc(endDate);
+  const visits: Array<{
+    visitDate: string;
+    status: 'Scheduled';
+    technicianName: string | null;
+    remarks: string | null;
+  }> = [];
+
+  for (let i = 0; i < 24; i++) {
+    const visit = addMonthsUtc(start, i * stepMonths);
+    if (visit.getTime() > end.getTime()) break;
+    visits.push({
+      visitDate: formatIsoDate(visit),
+      status: 'Scheduled',
+      technicianName: technicianName || null,
+      remarks: null,
+    });
+  }
+
+  if (visits.length === 0) {
+    visits.push({
+      visitDate: startDate,
+      status: 'Scheduled',
+      technicianName: technicianName || null,
+      remarks: null,
+    });
+  }
+
+  return visits;
+}
+
+async function generateAmcCode(): Promise<string> {
+  const seq = await getNextSequence('amc_code');
+  return `AMC-${String(seq).padStart(5, '0')}`;
+}
+
+async function enrichAmcContracts(docs: any[]) {
+  const userIds = new Set<number>();
+  for (const d of docs) {
+    if (d.assignedEngineerId) userIds.add(d.assignedEngineerId);
+    if (d.assignedExecutiveId) userIds.add(d.assignedExecutiveId);
+  }
+
+  const usersMap = new Map<number, { id: number; name: string; email: string }>();
+  if (userIds.size > 0) {
+    const users = await User.find({ id: { $in: Array.from(userIds) } })
+      .select('id name email')
+      .lean();
+    for (const u of users) {
+      usersMap.set(u.id, { id: u.id, name: u.name, email: u.email });
+    }
+  }
+
+  return docs.map((d) => {
+    const cleaned = cleanDoc(d);
+    return {
+      ...cleaned,
+      assignedEngineer: d.assignedEngineerId ? usersMap.get(d.assignedEngineerId) || null : null,
+      assignedExecutive: d.assignedExecutiveId
+        ? usersMap.get(d.assignedExecutiveId) || null
+        : null,
+      createdAt: d.createdAt instanceof Date ? d.createdAt.toISOString() : d.createdAt,
+      updatedAt: d.updatedAt instanceof Date ? d.updatedAt.toISOString() : d.updatedAt,
+    };
+  });
+}
+
+// GET /api/amc — List AMC contracts (auto-flags Expiring Soon <= 30d and Expired)
+apiRouter.get('/amc', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const filter: Record<string, any> = {};
+
+    // Strict RBAC isolation: Client accounts only see their own building's AMC contracts
+    if (isClientRole(req.user!.role)) {
+      filter.email = req.user!.email.toLowerCase();
+    }
+
+    const contractType = String(req.query.contractType || '').trim();
+    if (contractType && contractType !== 'All') {
+      filter.contractType = contractType;
+    }
+
+    const paymentStatus = String(req.query.paymentStatus || '').trim();
+    if (paymentStatus && paymentStatus !== 'All') {
+      filter.paymentStatus = paymentStatus;
+    }
+
+    const search = String(req.query.search || '').trim();
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), 'i');
+      filter.$or = [
+        { amcCode: rx },
+        { clientName: rx },
+        { buildingName: rx },
+        { contactPerson: rx },
+        { email: rx },
+      ];
+    }
+
+    const docs = await AmcContract.find(filter).sort({ createdAt: -1 }).lean();
+
+    // Auto-update statuses when contracts cross the 30-day renewal window or expire
+    const statusUpdates: Array<{ id: number; status: string }> = [];
+    for (const doc of docs) {
+      const nextStatus = computeAmcStatus(doc.endDate, doc.status);
+      if (nextStatus !== doc.status) {
+        doc.status = nextStatus;
+        statusUpdates.push({ id: doc.id, status: nextStatus });
+      }
+    }
+
+    if (statusUpdates.length > 0) {
+      await Promise.all(
+        statusUpdates.map((u) =>
+          AmcContract.updateOne(
+            { id: u.id },
+            { $set: { status: u.status, updatedAt: new Date() } }
+          )
+        )
+      );
+    }
+
+    const statusFilter = String(req.query.status || '').trim();
+    const filteredDocs =
+      statusFilter && statusFilter !== 'All'
+        ? docs.filter((d) => d.status === statusFilter)
+        : docs;
+
+    const enriched = await enrichAmcContracts(filteredDocs);
+    res.json(enriched);
+  } catch (error: any) {
+    console.error('GET /api/amc error:', error);
+    res.status(500).json({ error: 'Failed to load AMC contracts' });
+  }
+});
+
+// GET /api/amc/:id — Single AMC contract
+apiRouter.get('/amc/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseNumericId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid AMC contract ID' });
+
+    const doc = await AmcContract.findOne({ id }).lean();
+    if (!doc) return res.status(404).json({ error: 'AMC contract not found' });
+
+    if (
+      isClientRole(req.user!.role) &&
+      doc.email.toLowerCase() !== req.user!.email.toLowerCase()
+    ) {
+      return res.status(403).json({ error: 'You do not have permission to view this AMC contract.' });
+    }
+
+    const nextStatus = computeAmcStatus(doc.endDate, doc.status);
+    if (nextStatus !== doc.status) {
+      doc.status = nextStatus;
+      await AmcContract.updateOne({ id }, { $set: { status: nextStatus, updatedAt: new Date() } });
+    }
+
+    const [enriched] = await enrichAmcContracts([doc]);
+    res.json(enriched);
+  } catch (error: any) {
+    console.error('GET /api/amc/:id error:', error);
+    res.status(500).json({ error: 'Failed to load AMC contract' });
+  }
+});
+
+// POST /api/amc — Create new AMC contract
+apiRouter.post('/amc', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
+  try {
+    const parsed = createAmcSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid AMC contract details.',
+      });
+    }
+
+    const data = parsed.data;
+    if (parseIsoDateUtc(data.endDate).getTime() < parseIsoDateUtc(data.startDate).getTime()) {
+      return res.status(400).json({ error: 'End date must be on or after the start date.' });
+    }
+
+    const id = await getNextSequence('amc_contracts');
+    const amcCode = await generateAmcCode();
+    const amounts = calculateAmcAmounts(data.annualValue, data.gstRate ?? AMC_DEFAULT_GST_RATE);
+    const status = computeAmcStatus(data.endDate, 'Active');
+
+    let engineerName: string | null = null;
+    if (data.assignedEngineerId) {
+      const eng = await User.findOne({ id: data.assignedEngineerId }).select('name').lean();
+      engineerName = eng?.name || null;
+    }
+
+    const scheduledServices = generateScheduledServices(
+      data.startDate,
+      data.endDate,
+      data.serviceFrequency,
+      engineerName
+    );
+
+    const created = await AmcContract.create({
+      id,
+      amcCode,
+      clientName: data.clientName,
+      buildingName: data.buildingName,
+      siteAddress: data.siteAddress,
+      contactPerson: data.contactPerson,
+      phone: data.phone,
+      email: data.email.toLowerCase(),
+      leadId: data.leadId ?? null,
+      quotationId: data.quotationId ?? null,
+      elevatorDetails: data.elevatorDetails,
+      contractType: data.contractType,
+      startDate: data.startDate,
+      endDate: data.endDate,
+      serviceFrequency: data.serviceFrequency,
+      annualValue: amounts.annualValue,
+      gstAmount: amounts.gstAmount,
+      totalAmount: amounts.totalAmount,
+      paymentStatus: data.paymentStatus,
+      status,
+      assignedEngineerId: data.assignedEngineerId ?? null,
+      assignedExecutiveId: data.assignedExecutiveId ?? req.user!.id,
+      scheduledServices,
+      notes: data.notes ?? null,
+      createdById: req.user!.id,
+    });
+
+    await logAuditEvent({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      userRole: req.user!.role,
+      action: 'CREATE_AMC',
+      entityType: 'AMC_CONTRACT',
+      entityId: String(id),
+      details: `Created ${amcCode} (${data.contractType}) for ${data.buildingName} — ₹${amounts.totalAmount.toLocaleString('en-IN')}`,
+    });
+
+    await trackCrmAction({
+      userId: req.user!.id,
+      eventType: 'AMC_CREATE',
+      moduleName: 'AMC & Renewals',
+      pagePath: '/api/amc',
+      actionName: 'Created AMC Contract',
+      recordType: 'AMC_CONTRACT',
+      recordId: amcCode,
+      metadata: {
+        buildingName: data.buildingName,
+        contractType: data.contractType,
+        totalAmount: amounts.totalAmount,
+        visitsGenerated: scheduledServices.length,
+      },
+    }).catch(() => {});
+
+    const [enriched] = await enrichAmcContracts([created.toObject()]);
+    res.status(201).json(enriched);
+  } catch (error: any) {
+    if (isDuplicateKeyError(error)) {
+      return res.status(409).json({ error: 'Duplicate AMC code encountered. Please retry.' });
+    }
+    console.error('POST /api/amc error:', error);
+    res.status(500).json({ error: 'Failed to create AMC contract' });
+  }
+});
+
+// PATCH /api/amc/:id — Update AMC contract, payment status, or scheduled service visits
+apiRouter.patch('/amc/:id', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseNumericId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid AMC contract ID' });
+
+    const parsed = updateAmcSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid AMC update payload.',
+      });
+    }
+
+    const existing = await AmcContract.findOne({ id }).lean();
+    if (!existing) return res.status(404).json({ error: 'AMC contract not found' });
+
+    const data = parsed.data;
+    const updates: Record<string, any> = { updatedAt: new Date() };
+
+    if (data.clientName !== undefined) updates.clientName = data.clientName;
+    if (data.buildingName !== undefined) updates.buildingName = data.buildingName;
+    if (data.siteAddress !== undefined) updates.siteAddress = data.siteAddress;
+    if (data.contactPerson !== undefined) updates.contactPerson = data.contactPerson;
+    if (data.phone !== undefined) updates.phone = data.phone;
+    if (data.email !== undefined) updates.email = data.email.toLowerCase();
+    if (data.leadId !== undefined) updates.leadId = data.leadId;
+    if (data.quotationId !== undefined) updates.quotationId = data.quotationId;
+    if (data.elevatorDetails !== undefined) updates.elevatorDetails = data.elevatorDetails;
+    if (data.contractType !== undefined) updates.contractType = data.contractType;
+    if (data.startDate !== undefined) updates.startDate = data.startDate;
+    if (data.endDate !== undefined) updates.endDate = data.endDate;
+    if (data.serviceFrequency !== undefined) updates.serviceFrequency = data.serviceFrequency;
+    if (data.paymentStatus !== undefined) updates.paymentStatus = data.paymentStatus;
+    if (data.assignedEngineerId !== undefined) updates.assignedEngineerId = data.assignedEngineerId;
+    if (data.assignedExecutiveId !== undefined) updates.assignedExecutiveId = data.assignedExecutiveId;
+    if (data.scheduledServices !== undefined) updates.scheduledServices = data.scheduledServices;
+    if (data.notes !== undefined) updates.notes = data.notes;
+
+    const effectiveStart = updates.startDate ?? existing.startDate;
+    const effectiveEnd = updates.endDate ?? existing.endDate;
+    if (parseIsoDateUtc(effectiveEnd).getTime() < parseIsoDateUtc(effectiveStart).getTime()) {
+      return res.status(400).json({ error: 'End date must be on or after the start date.' });
+    }
+
+    if (data.annualValue !== undefined || data.gstRate !== undefined) {
+      const amounts = calculateAmcAmounts(
+        data.annualValue ?? existing.annualValue,
+        data.gstRate ?? AMC_DEFAULT_GST_RATE
+      );
+      updates.annualValue = amounts.annualValue;
+      updates.gstAmount = amounts.gstAmount;
+      updates.totalAmount = amounts.totalAmount;
+    }
+
+    if (data.status !== undefined) {
+      updates.status =
+        data.status === 'Cancelled' || data.status === 'Renewed'
+          ? data.status
+          : computeAmcStatus(effectiveEnd, data.status);
+    } else if (data.endDate !== undefined) {
+      updates.status = computeAmcStatus(effectiveEnd, existing.status);
+    }
+
+    const updated = await AmcContract.findOneAndUpdate(
+      { id },
+      { $set: updates },
+      { new: true }
+    ).lean();
+
+    await logAuditEvent({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      userRole: req.user!.role,
+      action: data.scheduledServices ? 'LOG_AMC_SERVICE' : 'UPDATE_AMC',
+      entityType: 'AMC_CONTRACT',
+      entityId: String(id),
+      details: `Updated ${existing.amcCode} (${existing.buildingName})${data.paymentStatus ? ` • Payment: ${data.paymentStatus}` : ''}${data.scheduledServices ? ` • Services updated` : ''}`,
+    });
+
+    await trackCrmAction({
+      userId: req.user!.id,
+      eventType: data.scheduledServices ? 'AMC_SERVICE_LOG' : 'AMC_UPDATE',
+      moduleName: 'AMC & Renewals',
+      pagePath: `/api/amc/${id}`,
+      actionName: data.scheduledServices ? 'Updated AMC Service Visit' : 'Updated AMC Contract',
+      recordType: 'AMC_CONTRACT',
+      recordId: existing.amcCode,
+      metadata: {
+        updatedFields: Object.keys(data),
+      },
+    }).catch(() => {});
+
+    const [enriched] = await enrichAmcContracts([updated]);
+    res.json(enriched);
+  } catch (error: any) {
+    console.error('PATCH /api/amc/:id error:', error);
+    res.status(500).json({ error: 'Failed to update AMC contract' });
+  }
+});
+
+// POST /api/amc/:id/renew — One-click renewal (marks old Renewed, creates next 1-year contract)
+apiRouter.post('/amc/:id/renew', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseNumericId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid AMC contract ID' });
+
+    const parsed = renewAmcSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid renewal options.',
+      });
+    }
+
+    const oldContract = await AmcContract.findOne({ id }).lean();
+    if (!oldContract) return res.status(404).json({ error: 'AMC contract not found' });
+    if (oldContract.status === 'Renewed') {
+      return res.status(409).json({ error: 'This AMC contract has already been renewed.' });
+    }
+
+    // New contract starts the day after previous endDate and spans 1 full year
+    const prevEnd = parseIsoDateUtc(oldContract.endDate);
+    const nextStart = new Date(prevEnd.getTime() + 24 * 60 * 60 * 1000);
+    const nextEnd = new Date(addMonthsUtc(nextStart, 12).getTime() - 24 * 60 * 60 * 1000);
+
+    const startDate = formatIsoDate(nextStart);
+    const endDate = formatIsoDate(nextEnd);
+    const contractType = parsed.data.contractType ?? oldContract.contractType;
+    const serviceFrequency = parsed.data.serviceFrequency ?? oldContract.serviceFrequency;
+    const amounts = calculateAmcAmounts(
+      parsed.data.annualValue ?? oldContract.annualValue,
+      parsed.data.gstRate ?? AMC_DEFAULT_GST_RATE
+    );
+
+    const newId = await getNextSequence('amc_contracts');
+    const newAmcCode = await generateAmcCode();
+
+    let engineerName: string | null = null;
+    if (oldContract.assignedEngineerId) {
+      const eng = await User.findOne({ id: oldContract.assignedEngineerId }).select('name').lean();
+      engineerName = eng?.name || null;
+    }
+
+    const scheduledServices = generateScheduledServices(
+      startDate,
+      endDate,
+      serviceFrequency,
+      engineerName
+    );
+
+    const renewedDoc = await AmcContract.create({
+      id: newId,
+      amcCode: newAmcCode,
+      clientName: oldContract.clientName,
+      buildingName: oldContract.buildingName,
+      siteAddress: oldContract.siteAddress,
+      contactPerson: oldContract.contactPerson,
+      phone: oldContract.phone,
+      email: oldContract.email,
+      leadId: oldContract.leadId ?? null,
+      quotationId: oldContract.quotationId ?? null,
+      elevatorDetails: oldContract.elevatorDetails,
+      contractType,
+      startDate,
+      endDate,
+      serviceFrequency,
+      annualValue: amounts.annualValue,
+      gstAmount: amounts.gstAmount,
+      totalAmount: amounts.totalAmount,
+      paymentStatus: 'Pending',
+      status: computeAmcStatus(endDate, 'Active'),
+      assignedEngineerId: oldContract.assignedEngineerId ?? null,
+      assignedExecutiveId: oldContract.assignedExecutiveId ?? req.user!.id,
+      scheduledServices,
+      notes:
+        parsed.data.notes ??
+        `Renewed from ${oldContract.amcCode} (${oldContract.startDate} to ${oldContract.endDate}).`,
+      renewedFromId: oldContract.id,
+      createdById: req.user!.id,
+    });
+
+    const previousUpdated = await AmcContract.findOneAndUpdate(
+      { id: oldContract.id },
+      { $set: { status: 'Renewed', renewedToId: newId, updatedAt: new Date() } },
+      { new: true }
+    ).lean();
+
+    await logAuditEvent({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      userRole: req.user!.role,
+      action: 'RENEW_AMC',
+      entityType: 'AMC_CONTRACT',
+      entityId: String(newId),
+      details: `Renewed ${oldContract.amcCode} -> ${newAmcCode} for ${oldContract.buildingName} (${startDate} to ${endDate})`,
+    });
+
+    await trackCrmAction({
+      userId: req.user!.id,
+      eventType: 'AMC_RENEW',
+      moduleName: 'AMC & Renewals',
+      pagePath: `/api/amc/${id}/renew`,
+      actionName: 'Renewed AMC Contract',
+      recordType: 'AMC_CONTRACT',
+      recordId: newAmcCode,
+      metadata: {
+        previousAmcCode: oldContract.amcCode,
+        startDate,
+        endDate,
+        totalAmount: amounts.totalAmount,
+      },
+    }).catch(() => {});
+
+    const [previous, renewed] = await enrichAmcContracts([
+      previousUpdated,
+      renewedDoc.toObject(),
+    ]);
+
+    // Non-blocking AMC renewal confirmation email
+    if (oldContract.email && isValidEmailAddress(oldContract.email)) {
+      getCompanyDisplayName()
+        .then((companyName) =>
+          sendAmcRenewalReminderEmail({
+            to: oldContract.email!,
+            clientName: oldContract.clientName,
+            buildingName: oldContract.buildingName,
+            amcCode: newAmcCode,
+            contractType,
+            startDate,
+            endDate,
+            totalAmount: amounts.totalAmount,
+            status: renewedDoc.status,
+            isRenewed: true,
+            previousAmcCode: oldContract.amcCode,
+            companyName,
+          })
+        )
+        .catch(() => {});
+    }
+
+    res.status(201).json({ previous, renewed });
+  } catch (error: any) {
+    console.error('POST /api/amc/:id/renew error:', error);
+    res.status(500).json({ error: 'Failed to renew AMC contract' });
+  }
+});
+
+// POST /api/amc/:id/send-reminder — Send AMC renewal reminder email to client
+apiRouter.post('/amc/:id/send-reminder', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseNumericId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid AMC contract ID' });
+
+    const contract = await AmcContract.findOne({ id }).lean();
+    if (!contract) return res.status(404).json({ error: 'AMC contract not found' });
+
+    if (!contract.email || !isValidEmailAddress(contract.email)) {
+      return res.status(400).json({ error: 'This AMC contract does not have a valid client email address.' });
+    }
+
+    const companyName = await getCompanyDisplayName();
+    const result = await sendAmcRenewalReminderEmail({
+      to: contract.email,
+      clientName: contract.clientName,
+      buildingName: contract.buildingName,
+      amcCode: contract.amcCode,
+      contractType: contract.contractType,
+      startDate: contract.startDate,
+      endDate: contract.endDate,
+      totalAmount: contract.totalAmount,
+      status: contract.status,
+      isRenewed: false,
+      companyName,
+    });
+
+    await logAuditEvent({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      userRole: req.user!.role,
+      action: 'SEND_AMC_REMINDER',
+      entityType: 'AMC_CONTRACT',
+      entityId: String(contract.id),
+      details: result.sent
+        ? `Sent renewal reminder for ${contract.amcCode} to ${contract.email}`
+        : `Renewal reminder skipped/failed for ${contract.amcCode}: ${result.reason}`,
+    });
+
+    if (!result.sent) {
+      return res.status(isSmtpConfigured() ? 502 : 400).json({
+        sent: false,
+        error: result.reason || 'Failed to send renewal reminder email.',
+      });
+    }
+
+    res.json({ sent: true, message: `Renewal reminder sent to ${contract.email}.` });
+  } catch (error: any) {
+    console.error('POST /api/amc/:id/send-reminder error:', error);
+    res.status(500).json({ error: 'Failed to send AMC renewal reminder' });
+  }
+});
+
+// DELETE /api/amc/:id — Delete AMC contract (Admin / Owner / Manager only)
+apiRouter.delete(
+  '/amc/:id',
+  requireAuth,
+  requireRole(['admin', 'owner', 'manager']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = parseNumericId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'Invalid AMC contract ID' });
+
+      const existing = await AmcContract.findOne({ id }).lean();
+      if (!existing) return res.status(404).json({ error: 'AMC contract not found' });
+
+      await AmcContract.deleteOne({ id });
+
+      await logAuditEvent({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        userRole: req.user!.role,
+        action: 'DELETE_AMC',
+        entityType: 'AMC_CONTRACT',
+        entityId: String(id),
+        details: `Deleted ${existing.amcCode} (${existing.buildingName})`,
+      });
+
+      await trackCrmAction({
+        userId: req.user!.id,
+        eventType: 'AMC_DELETE',
+        moduleName: 'AMC & Renewals',
+        pagePath: `/api/amc/${id}`,
+        actionName: 'Deleted AMC Contract',
+        recordType: 'AMC_CONTRACT',
+        recordId: existing.amcCode,
+      }).catch(() => {});
+
+      res.json({ success: true });
+    } catch (error: any) {
+      console.error('DELETE /api/amc/:id error:', error);
+      res.status(500).json({ error: 'Failed to delete AMC contract' });
+    }
+  }
+);

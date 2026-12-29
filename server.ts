@@ -12,6 +12,7 @@ import {
   scheduleDatabaseReconnect,
 } from './src/db/index.ts';
 import { apiRouter, handleChatRequest } from './src/server/api.ts';
+import { getSmtpStatusAsync } from './src/lib/mailer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -100,14 +101,8 @@ async function startServer() {
 
   app.use(express.json({ limit: '2mb' }));
 
-  app.get('/api/health', (_req, res) => {
-    const emailFlag = (process.env.EMAIL_ENABLED ?? '').trim().toLowerCase();
-    const emailEnabled = !(emailFlag === 'false' || emailFlag === '0' || emailFlag === 'no');
-    const smtpConfigured = Boolean(
-      process.env.SMTP_HOST?.trim() &&
-        process.env.SMTP_USER?.trim() &&
-        process.env.SMTP_PASS?.trim()
-    );
+  app.get('/api/health', async (_req, res) => {
+    const smtpStatus = await getSmtpStatusAsync().catch(() => null);
 
     res.json({
       status: 'ok',
@@ -115,7 +110,8 @@ async function startServer() {
       databaseConnected: isDatabaseConnected(),
       databaseStatus: getDatabaseStatus(),
       firebaseVerificationMode: 'google_public_x509_certs',
-      emailMode: emailEnabled && smtpConfigured ? 'smtp_active' : 'console_log',
+      emailMode: smtpStatus?.configured ? 'smtp_active' : 'console_log',
+      smtpSource: smtpStatus?.source ?? 'none',
     });
   });
 

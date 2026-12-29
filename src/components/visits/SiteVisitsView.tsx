@@ -26,6 +26,8 @@ import { useAuth } from '../../context/AuthContext.tsx';
 
 interface SiteVisitsViewProps {
   initialLead?: Lead | null;
+  openCreateTrigger?: number;
+  onClearOpenCreateTrigger?: () => void;
 }
 
 const CONSTRUCTION_STAGES = [
@@ -37,7 +39,11 @@ const CONSTRUCTION_STAGES = [
   'Completed',
 ];
 
-export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) => {
+export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
+  initialLead,
+  openCreateTrigger,
+  onClearOpenCreateTrigger,
+}) => {
   const { user } = useAuth();
   const { showToast } = useToast();
 
@@ -56,6 +62,9 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingVisit, setEditingVisit] = useState<SiteVisit | null>(null);
   const [completeModalVisit, setCompleteModalVisit] = useState<SiteVisit | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [completeError, setCompleteError] = useState<string | null>(null);
 
   // Form State
   const [formData, setFormData] = useState({
@@ -116,6 +125,7 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
 
   const openScheduleModal = (prefillLead?: Lead | null) => {
     setEditingVisit(null);
+    setFormError(null);
     const targetLead = prefillLead || (leads.length > 0 ? leads[0] : null);
 
     setFormData({
@@ -140,6 +150,13 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
     setIsModalOpen(true);
   };
 
+  useEffect(() => {
+    if (openCreateTrigger && openCreateTrigger > 0) {
+      openScheduleModal(initialLead);
+      onClearOpenCreateTrigger?.();
+    }
+  }, [openCreateTrigger]);
+
   const handleLeadSelect = (leadIdStr: string) => {
     const selected = leads.find((l) => String(l.id) === leadIdStr);
     if (selected) {
@@ -154,27 +171,55 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
         liftRequirements: `${selected.requiredLiftQty} units, ${selected.buildingType}`,
         assignedUserId: selected.assignedUserId ? String(selected.assignedUserId) : prev.assignedUserId,
       }));
+    } else {
+      setFormData((prev) => ({ ...prev, leadId: '' }));
     }
   };
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+    if (!formData.projectName.trim()) {
+      setFormError('Project name is required.');
+      return;
+    }
+    if (!formData.siteAddress.trim()) {
+      setFormError('Site address is required.');
+      return;
+    }
+    if (!formData.visitDate) {
+      setFormError('Visit date is required.');
+      return;
+    }
+    setSubmitting(true);
     try {
+      const payload = {
+        ...formData,
+        leadId: formData.leadId ? parseInt(formData.leadId, 10) : null,
+        projectName: formData.projectName.trim(),
+        siteAddress: formData.siteAddress.trim(),
+      };
       if (editingVisit) {
-        await api.updateSiteVisit(editingVisit.id, formData);
+        await api.updateSiteVisit(editingVisit.id, payload);
         showToast(`Site visit ${editingVisit.visitNumber} updated!`, 'success');
       } else {
-        const created = await api.createSiteVisit(formData);
+        const created = await api.createSiteVisit(payload);
         showToast(`Site visit ${created.visitNumber} scheduled successfully!`, 'success');
       }
       setIsModalOpen(false);
       loadData();
     } catch (err: any) {
-      showToast(err.message || 'Operation failed', 'error');
+      console.error('Site visit save error:', err);
+      const msg = err?.message || 'Failed to save site visit.';
+      setFormError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const openCompleteModal = (visit: SiteVisit) => {
+    setCompleteError(null);
     setCompleteModalVisit(visit);
     setCompletionData({
       discussionNotes: visit.discussionNotes || 'Verified shaft clear dimensions, pit depth, and overhead clearance.',
@@ -187,6 +232,12 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
   const handleCompleteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!completeModalVisit) return;
+    setCompleteError(null);
+    if (!completionData.discussionNotes.trim()) {
+      setCompleteError('Site measurement & discussion notes are required.');
+      return;
+    }
+    setSubmitting(true);
     try {
       await api.updateSiteVisit(completeModalVisit.id, {
         status: 'Completed',
@@ -196,7 +247,12 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
       setCompleteModalVisit(null);
       loadData();
     } catch (err: any) {
-      showToast(err.message || 'Failed to complete visit', 'error');
+      console.error('Complete visit error:', err);
+      const msg = err?.message || 'Failed to complete visit';
+      setCompleteError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -245,8 +301,9 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
             </button>
           </div>
           <button
+            type="button"
             onClick={() => openScheduleModal()}
-            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors"
+            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" /> Schedule Visit
           </button>
@@ -414,7 +471,7 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
                             onClick={() => {
                               setEditingVisit(v);
                               setFormData({
-                                leadId: String(v.leadId),
+                                leadId: v.leadId ? String(v.leadId) : '',
                                 projectName: v.projectName,
                                 siteAddress: v.siteAddress,
                                 contactPerson: v.contactPerson || '',
@@ -532,29 +589,42 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
 
       {/* Schedule / Edit Visit Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-4 my-8">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-4 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <h2 className="text-base font-bold text-slate-900">
                 {editingVisit ? `Edit Visit ${editingVisit.visitNumber}` : 'Schedule Elevator Site Visit'}
               </h2>
-              <button onClick={() => setIsModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setIsModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleFormSubmit} className="space-y-4 text-xs">
+            {formError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleFormSubmit} noValidate className="space-y-4 text-xs">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Related Customer Lead <span className="text-rose-500">*</span>
+                  Related Customer Lead <span className="text-slate-400 font-normal">(Optional)</span>
                 </label>
                 <select
-                  required
                   value={formData.leadId}
                   onChange={(e) => handleLeadSelect(e.target.value)}
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-500 bg-white"
                 >
-                  <option value="">Select an active lead...</option>
+                  <option value="">Direct site visit (or link a lead)...</option>
                   {leads.map((l) => (
                     <option key={l.id} value={l.id}>
                       {l.leadNumber} - {l.customerName} ({l.projectName})
@@ -683,9 +753,10 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow-xs"
+                  disabled={submitting}
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-xl shadow-xs cursor-pointer"
                 >
-                  {editingVisit ? 'Update Visit' : 'Schedule Visit'}
+                  {submitting ? 'Saving...' : editingVisit ? 'Update Visit' : 'Schedule Visit'}
                 </button>
               </div>
             </form>
@@ -695,8 +766,8 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
 
       {/* Mark Completed Modal */}
       {completeModalVisit && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
@@ -704,12 +775,26 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
                 </h2>
                 <p className="text-xs text-slate-500">{completeModalVisit.projectName}</p>
               </div>
-              <button onClick={() => setCompleteModalVisit(null)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setCompleteModalVisit(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleCompleteSubmit} className="space-y-4 text-xs">
+            {completeError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{completeError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleCompleteSubmit} noValidate className="space-y-4 text-xs">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
                   Site Measurement & Discussion Notes <span className="text-rose-500">*</span>
@@ -766,9 +851,10 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({ initialLead }) =
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl shadow-xs"
+                  disabled={submitting}
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold rounded-xl shadow-xs cursor-pointer"
                 >
-                  Save & Complete Visit
+                  {submitting ? 'Saving...' : 'Save & Complete Visit'}
                 </button>
               </div>
             </form>

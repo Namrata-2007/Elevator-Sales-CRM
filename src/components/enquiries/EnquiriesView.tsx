@@ -16,6 +16,7 @@ import {
   X,
   Printer,
   Compass,
+  AlertCircle,
 } from 'lucide-react';
 import { api, formatCurrency, formatDate } from '../../lib/api.ts';
 import { Enquiry, Lead, EnquiryStatus, LiftType } from '../../types/crm.ts';
@@ -25,6 +26,8 @@ import { useAuth } from '../../context/AuthContext.tsx';
 
 interface EnquiriesViewProps {
   onOpenCreateQuotationWithEnquiry?: (enquiry: Enquiry) => void;
+  openCreateTrigger?: number;
+  onClearOpenCreateTrigger?: () => void;
 }
 
 const LIFT_TYPES: LiftType[] = ['Passenger', 'Goods', 'Hospital', 'Home', 'Capsule', 'Other'];
@@ -38,6 +41,8 @@ const STATUS_OPTIONS: EnquiryStatus[] = [
 
 export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
   onOpenCreateQuotationWithEnquiry,
+  openCreateTrigger,
+  onClearOpenCreateTrigger,
 }) => {
   const { user } = useAuth();
   const { showToast } = useToast();
@@ -55,6 +60,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingEnquiry, setEditingEnquiry] = useState<Enquiry | null>(null);
   const [viewingEnquiry, setViewingEnquiry] = useState<Enquiry | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Form State
   const [formData, setFormData] = useState({
@@ -120,6 +127,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
 
   const openCreateModal = () => {
     setEditingEnquiry(null);
+    setFormError(null);
     const firstLead = leads[0];
     setFormData({
       leadId: firstLead ? String(firstLead.id) : '',
@@ -159,6 +167,13 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
     setIsModalOpen(true);
   };
 
+  useEffect(() => {
+    if (openCreateTrigger && openCreateTrigger > 0) {
+      openCreateModal();
+      onClearOpenCreateTrigger?.();
+    }
+  }, [openCreateTrigger]);
+
   const handleLeadSelect = (leadIdStr: string) => {
     const selected = leads.find((l) => String(l.id) === leadIdStr);
     if (selected) {
@@ -177,23 +192,46 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
         numberOfOpenings: selected.numberOfFloors,
         expectedBudget: selected.estimatedBudget ? String(selected.estimatedBudget) : prev.expectedBudget,
       }));
+    } else {
+      setFormData((prev) => ({ ...prev, leadId: '' }));
     }
   };
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+    if (!formData.projectName.trim()) {
+      setFormError('Project name is required.');
+      return;
+    }
+    if (!formData.customerName.trim()) {
+      setFormError('Customer / client name is required.');
+      return;
+    }
+    setSubmitting(true);
     try {
+      const payload = {
+        ...formData,
+        leadId: formData.leadId ? parseInt(formData.leadId, 10) : null,
+        projectName: formData.projectName.trim(),
+        customerName: formData.customerName.trim(),
+      };
       if (editingEnquiry) {
-        await api.updateEnquiry(editingEnquiry.id, formData);
+        await api.updateEnquiry(editingEnquiry.id, payload);
         showToast(`Enquiry ${editingEnquiry.enquiryNumber} updated!`, 'success');
       } else {
-        const created = await api.createEnquiry(formData);
+        const created = await api.createEnquiry(payload);
         showToast(`Enquiry ${created.enquiryNumber} created successfully!`, 'success');
       }
       setIsModalOpen(false);
       loadData();
     } catch (err: any) {
-      showToast(err.message || 'Operation failed', 'error');
+      console.error('Enquiry save error:', err);
+      const msg = err?.message || 'Failed to save enquiry.';
+      setFormError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -229,8 +267,9 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
+            type="button"
             onClick={openCreateModal}
-            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors"
+            className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" /> New Technical Enquiry
           </button>
@@ -395,7 +434,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
                           onClick={() => {
                             setEditingEnquiry(enq);
                             setFormData({
-                              leadId: String(enq.leadId),
+                              leadId: enq.leadId ? String(enq.leadId) : '',
                               projectName: enq.projectName,
                               customerName: enq.customerName,
                               mobileNumber: enq.mobileNumber || '',
@@ -457,8 +496,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
 
       {/* Add / Edit Technical Enquiry Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-4xl w-full p-6 shadow-2xl space-y-4 my-8">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-4xl w-full p-6 shadow-2xl space-y-4 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-slate-900">
@@ -468,12 +507,26 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
                 </h2>
                 <p className="text-xs text-slate-500">Capture engineering, hoistway, and commercial specifications</p>
               </div>
-              <button onClick={() => setIsModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setIsModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleFormSubmit} className="space-y-5 text-xs max-h-[75vh] overflow-y-auto pr-1">
+            {formError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleFormSubmit} noValidate className="space-y-5 text-xs max-h-[75vh] overflow-y-auto pr-1">
               {/* Section 1: Customer & Building */}
               <div>
                 <h3 className="font-bold text-slate-900 uppercase text-[11px] tracking-wider mb-2 text-blue-600 border-b pb-1">
@@ -482,15 +535,14 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">
-                      Link Existing Lead <span className="text-rose-500">*</span>
+                      Link Existing Lead <span className="text-slate-400 font-normal">(Optional)</span>
                     </label>
                     <select
-                      required
                       value={formData.leadId}
                       onChange={(e) => handleLeadSelect(e.target.value)}
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
                     >
-                      <option value="">Select lead...</option>
+                      <option value="">Direct enquiry (or link a lead)...</option>
                       {leads.map((l) => (
                         <option key={l.id} value={l.id}>
                           {l.leadNumber} - {l.customerName} ({l.projectName})
@@ -824,9 +876,14 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow-xs"
+                  disabled={submitting}
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-xl shadow-xs cursor-pointer"
                 >
-                  {editingEnquiry ? 'Save Specification Changes' : 'Create Engineering Enquiry'}
+                  {submitting
+                    ? 'Saving...'
+                    : editingEnquiry
+                    ? 'Save Specification Changes'
+                    : 'Create Engineering Enquiry'}
                 </button>
               </div>
             </form>
@@ -836,8 +893,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
 
       {/* View Technical Spec Sheet Modal */}
       {viewingEnquiry && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-3xl w-full p-6 shadow-2xl space-y-5 my-8">
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-3xl w-full p-6 shadow-2xl space-y-5 my-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div>
                 <div className="flex items-center gap-2">

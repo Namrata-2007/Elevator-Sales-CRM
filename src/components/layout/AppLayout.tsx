@@ -25,6 +25,7 @@ import {
   Loader2,
   ShieldCheck,
   FileText,
+  Wrench,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { UserRole, FollowUp, isOwnerRole, isClientRole, getRoleDisplayLabel } from '../../types/crm.ts';
@@ -197,6 +198,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         { id: 'visits', label: 'Site Visits', icon: CalendarCheck },
         { id: 'enquiries', label: 'Technical Enquiries', icon: FileSpreadsheet },
         { id: 'quotations', label: 'Commercial Bids', icon: FileCheck2 },
+        { id: 'amc', label: 'AMC & Renewals', icon: Wrench },
         {
           id: 'followups',
           label: 'All Follow-ups',
@@ -221,6 +223,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           { id: 'visits', label: 'Site Inspections', icon: CalendarCheck },
           { id: 'enquiries', label: 'Technical Enquiries', icon: FileSpreadsheet },
           { id: 'quotations', label: 'Quotation Approvals', icon: FileCheck2 },
+          { id: 'amc', label: 'AMC & Renewals', icon: Wrench },
           {
             id: 'followups',
             label: 'Team Follow-ups',
@@ -240,6 +243,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           { id: 'visits', label: 'Site Visits', icon: CalendarCheck },
           { id: 'enquiries', label: 'Lift Enquiries', icon: FileSpreadsheet },
           { id: 'quotations', label: 'Quotations', icon: FileCheck2 },
+          { id: 'amc', label: 'AMC & Renewals', icon: Wrench },
           {
             id: 'followups',
             label: 'Follow-up Tasks',
@@ -267,6 +271,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           { id: 'client-projects', label: 'Client Projects', icon: FileText },
           { id: 'enquiries', label: 'Technical Specs & Reviews', icon: FileSpreadsheet },
           { id: 'visits', label: 'Hoistway Measurements', icon: CalendarCheck },
+          { id: 'amc', label: 'AMC & Renewals', icon: Wrench },
         ];
 
       case 'commercial':
@@ -274,6 +279,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           { id: 'dashboard', label: 'Commercial Dashboard', icon: LayoutDashboard },
           { id: 'client-projects', label: 'Client Projects', icon: FileText },
           { id: 'quotations', label: 'Quotations & Bids', icon: FileCheck2 },
+          { id: 'amc', label: 'AMC & Renewals', icon: Wrench },
           { id: 'enquiries', label: 'Technical Enquiries', icon: FileSpreadsheet },
           { id: 'followups', label: 'Commercial Follow-ups', icon: ClockAlert },
         ];
@@ -285,6 +291,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           { id: 'reports', label: 'Pipeline & Sales Analytics', icon: BarChart3 },
           { id: 'leads', label: 'Executive Lead Pipeline', icon: Users },
           { id: 'quotations', label: 'Commercial Bids Portfolio', icon: FileCheck2 },
+          { id: 'amc', label: 'AMC & Renewals', icon: Wrench },
           { id: 'monitoring', label: 'User Activity & Sessions', icon: Activity },
           { id: 'audit', label: 'Enterprise Audit Trail', icon: Shield },
         ];
@@ -639,8 +646,10 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                     {(isOwnerRole(userRole) ||
                       userRole === 'manager' ||
                       userRole === 'employee' ||
+                      userRole === 'executive' ||
                       userRole === 'commercial') && (
                       <button
+                        type="button"
                         onClick={onOpenNewQuotation}
                         className="w-full px-4 py-2 text-left text-xs sm:text-sm text-slate-700 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2.5 cursor-pointer"
                       >
