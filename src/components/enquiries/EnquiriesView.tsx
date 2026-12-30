@@ -19,6 +19,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { api, formatCurrency, formatDate } from '../../lib/api.ts';
+import { getIstTodayIso } from '../../lib/dateTime.ts';
 import { Enquiry, Lead, EnquiryStatus, LiftType } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
@@ -95,8 +96,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
     electricalWorkResponsibility: 'Client',
     expectedDeliveryTimeline: '6-8 Weeks',
     paymentTerms: '30% Advance, 60% Material Delivery, 10% Handover',
-    enquiryDate: new Date().toISOString().split('T')[0],
-    expectedQuotationDate: new Date(Date.now() + 4 * 86400000).toISOString().split('T')[0],
+    enquiryDate: getIstTodayIso(),
+    expectedQuotationDate: getIstTodayIso(new Date(Date.now() + 4 * 86400000)),
     status: 'Draft' as EnquiryStatus,
   });
 
@@ -160,8 +161,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({
       electricalWorkResponsibility: 'Client',
       expectedDeliveryTimeline: '6-8 Weeks',
       paymentTerms: '30% Advance, 60% Material Delivery, 10% Handover',
-      enquiryDate: new Date().toISOString().split('T')[0],
-      expectedQuotationDate: new Date(Date.now() + 4 * 86400000).toISOString().split('T')[0],
+      enquiryDate: getIstTodayIso(),
+      expectedQuotationDate: getIstTodayIso(new Date(Date.now() + 4 * 86400000)),
       status: 'Draft',
     });
     setIsModalOpen(true);

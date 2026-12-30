@@ -25,6 +25,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { api, formatDate, formatDateTime, formatDuration } from '../../lib/api.ts';
+import { formatIstTime } from '../../lib/dateTime.ts';
 import { UserSession, UserActivityLog, MonitoringSummary, SecurityEvent } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
 import { ConfirmModal } from '../common/ConfirmModal.tsx';
@@ -672,8 +673,7 @@ export const MonitoringView: React.FC = () => {
               ) : (
                 <div className="relative border-l-2 border-slate-200 ml-4 space-y-4 py-2">
                   {filteredTimeline.map((item) => {
-                    const d = new Date(item.eventTimestamp);
-                    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                    const timeStr = formatIstTime(item.eventTimestamp);
                     const dateStr = formatDate(item.eventTimestamp);
 
                     return (

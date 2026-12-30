@@ -15,8 +15,10 @@ import {
   X,
   Building,
 } from 'lucide-react';
-import { api, formatDate } from '../../lib/api.ts';
+import { api, formatDate, formatDateTime } from '../../lib/api.ts';
+import { formatTime12hLabel, getIstTodayIso, isSameIstDate } from '../../lib/dateTime.ts';
 import { CallLog, Lead, User as CRMUser } from '../../types/crm.ts';
+import { IstTimePicker } from '../common/IstTimePicker.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
 
@@ -66,6 +68,7 @@ export const CallsView: React.FC<CallsViewProps> = ({
     callDuration: '3 mins',
     discussionNotes: '',
     nextCallbackDate: '',
+    nextCallbackTime: '11:00 AM',
   });
 
   const loadData = async () => {
@@ -142,6 +145,7 @@ export const CallsView: React.FC<CallsViewProps> = ({
         callDuration: '3 mins',
         discussionNotes: '',
         nextCallbackDate: '',
+        nextCallbackTime: '11:00 AM',
       });
       loadData();
     } catch (err: any) {
@@ -168,9 +172,9 @@ export const CallsView: React.FC<CallsViewProps> = ({
     return true;
   });
 
-  // Today's date
-  const todayStr = new Date().toISOString().split('T')[0];
-  const callsToday = calls.filter((c) => c.createdAt && c.createdAt.startsWith(todayStr)).length;
+  // Today's date in IST
+  const todayStr = getIstTodayIso();
+  const callsToday = calls.filter((c) => isSameIstDate(c.createdAt, todayStr)).length;
   const interestedCalls = calls.filter((c) => c.callOutcome.includes('Interested')).length;
   const callbacksDue = calls.filter((c) => c.nextCallbackDate && c.nextCallbackDate <= todayStr).length;
 
@@ -335,8 +339,8 @@ export const CallsView: React.FC<CallsViewProps> = ({
               ) : (
                 filteredCalls.map((c) => (
                   <tr key={c.id} className="hover:bg-slate-50/70 transition-colors">
-                    <td className="py-3 px-4 whitespace-nowrap text-slate-500 font-mono">
-                      {formatDate(c.createdAt)}
+                    <td className="py-3 px-4 whitespace-nowrap text-slate-600 font-mono text-[11px]">
+                      {formatDateTime(c.createdAt)}
                     </td>
                     <td className="py-3 px-4">
                       <div className="font-semibold text-slate-900">{c.customerName}</div>
@@ -362,9 +366,15 @@ export const CallsView: React.FC<CallsViewProps> = ({
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap">
                       {c.nextCallbackDate ? (
-                        <span className="font-medium text-amber-700 bg-amber-50 px-2 py-0.5 rounded-lg border border-amber-200">
-                          {formatDate(c.nextCallbackDate)}
-                        </span>
+                        <div className="inline-flex flex-col gap-0.5 font-medium text-amber-700 bg-amber-50 px-2 py-1 rounded-lg border border-amber-200">
+                          <span>{formatDate(c.nextCallbackDate)}</span>
+                          {c.nextCallbackTime && (
+                            <span className="text-[10px] font-semibold text-amber-800 flex items-center gap-1">
+                              <Clock className="w-2.5 h-2.5" />
+                              {formatTime12hLabel(c.nextCallbackTime, '11:00 AM')} IST
+                            </span>
+                          )}
+                        </div>
                       ) : (
                         <span className="text-slate-400">—</span>
                       )}
@@ -495,16 +505,29 @@ export const CallsView: React.FC<CallsViewProps> = ({
                 </div>
               </div>
 
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Next Callback Date (Auto-creates follow-up task)
-                </label>
-                <input
-                  type="date"
-                  value={newCall.nextCallbackDate}
-                  onChange={(e) => setNewCall({ ...newCall, nextCallbackDate: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Next Callback Date (Auto follow-up)
+                  </label>
+                  <input
+                    type="date"
+                    value={newCall.nextCallbackDate}
+                    onChange={(e) => setNewCall({ ...newCall, nextCallbackDate: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Callback Time (HH:MM AM/PM IST)
+                  </label>
+                  <IstTimePicker
+                    value={newCall.nextCallbackTime}
+                    onChange={(val) => setNewCall({ ...newCall, nextCallbackTime: val })}
+                    defaultValue="11:00 AM"
+                    ariaLabel="Callback time in IST"
+                  />
+                </div>
               </div>
 
               <div>

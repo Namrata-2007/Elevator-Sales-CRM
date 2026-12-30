@@ -66,8 +66,19 @@ export interface ILead {
   nextFollowUpDate?: string | null;
   notes?: string | null;
   createdById?: number | null;
+  createdByName?: string | null;
+  activityLog?: ILeadActivityEntry[];
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface ILeadActivityEntry {
+  action: string;
+  details?: string | null;
+  timestamp: Date;
+  userId?: number | null;
+  userName?: string | null;
+  userRole?: string | null;
 }
 
 export interface ISiteVisit {
@@ -180,6 +191,7 @@ export interface IQuotationRevision {
   changeNotes?: string | null;
   createdBy?: string | null;
   createdAt: Date;
+  updatedAt?: Date;
 }
 
 export interface IFollowUp {
@@ -212,7 +224,9 @@ export interface ICallLog {
   callDuration?: string | null;
   discussionNotes?: string | null;
   nextCallbackDate?: string | null;
+  nextCallbackTime?: string | null;
   createdAt: Date;
+  updatedAt?: Date;
 }
 
 export interface IAuditLog {
@@ -408,9 +422,12 @@ export interface IClientProject {
 
 export interface IAmcServiceVisit {
   visitDate: string;
+  visitTime?: string | null;
   status: 'Scheduled' | 'Completed' | 'Missed';
   technicianName?: string | null;
   remarks?: string | null;
+  createdAt?: Date;
+  updatedAt?: Date;
 }
 
 export interface IAmcContract {
@@ -434,6 +451,7 @@ export interface IAmcContract {
   startDate: string;
   endDate: string;
   serviceFrequency: 'Monthly' | 'Bi-Monthly' | 'Quarterly';
+  defaultServiceTime?: string | null;
   annualValue: number;
   gstAmount: number;
   totalAmount: number;
@@ -520,6 +538,23 @@ const leadSchema = new Schema<ILead>(
     nextFollowUpDate: { type: String, default: null },
     notes: { type: String, default: null },
     createdById: { type: Number, default: null },
+    createdByName: { type: String, default: null },
+    activityLog: {
+      type: [
+        new Schema<ILeadActivityEntry>(
+          {
+            action: { type: String, required: true },
+            details: { type: String, default: null },
+            timestamp: { type: Date, required: true, default: Date.now },
+            userId: { type: Number, default: null },
+            userName: { type: String, default: null },
+            userRole: { type: String, default: null },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
   },
   {
     ...baseSchemaOptions,
@@ -667,7 +702,7 @@ const quotationRevisionSchema = new Schema<IQuotationRevision>(
   {
     ...baseSchemaOptions,
     collection: 'quotation_revisions',
-    timestamps: { createdAt: 'createdAt', updatedAt: false },
+    timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' },
   }
 );
 
@@ -707,11 +742,12 @@ const callLogSchema = new Schema<ICallLog>(
     callDuration: { type: String, default: '2 mins' },
     discussionNotes: { type: String, default: null },
     nextCallbackDate: { type: String, default: null },
+    nextCallbackTime: { type: String, default: null },
   },
   {
     ...baseSchemaOptions,
     collection: 'call_logs',
-    timestamps: { createdAt: 'createdAt', updatedAt: false },
+    timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' },
   }
 );
 
@@ -973,6 +1009,7 @@ clientProjectSchema.index({ createdAt: -1 });
 const amcServiceVisitSchema = new Schema<IAmcServiceVisit>(
   {
     visitDate: { type: String, required: true },
+    visitTime: { type: String, default: '10:00 AM' },
     status: {
       type: String,
       enum: ['Scheduled', 'Completed', 'Missed'],
@@ -982,7 +1019,7 @@ const amcServiceVisitSchema = new Schema<IAmcServiceVisit>(
     technicianName: { type: String, default: null },
     remarks: { type: String, default: null },
   },
-  { _id: false }
+  { _id: false, timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' } }
 );
 
 const amcContractSchema = new Schema<IAmcContract>(
@@ -1018,6 +1055,7 @@ const amcContractSchema = new Schema<IAmcContract>(
       required: true,
       default: 'Monthly',
     },
+    defaultServiceTime: { type: String, default: '10:00 AM' },
     annualValue: { type: Number, required: true, default: 0 },
     gstAmount: { type: Number, required: true, default: 0 },
     totalAmount: { type: Number, required: true, default: 0 },

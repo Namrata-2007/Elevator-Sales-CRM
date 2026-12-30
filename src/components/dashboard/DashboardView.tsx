@@ -24,8 +24,10 @@ import {
   Send,
   Eye,
   Check,
+  Clock,
 } from 'lucide-react';
-import { api, formatCurrency, formatDate } from '../../lib/api.ts';
+import { api, formatCurrency, formatDateTime } from '../../lib/api.ts';
+import { formatIstDateTimeShort, formatTime12hLabel } from '../../lib/dateTime.ts';
 import { DashboardData, Enquiry, Quotation } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
@@ -624,7 +626,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div key={log.id} className="py-2.5">
                       <div className="flex items-center justify-between font-semibold">
                         <span className="font-mono text-blue-600 text-[11px]">{log.action}</span>
-                        <span className="text-slate-400 text-[10px]">{formatDate(log.createdAt)}</span>
+                        <span className="text-slate-400 text-[10px] font-mono">
+                          {formatDateTime(log.createdAt)}
+                        </span>
                       </div>
                       <div className="text-slate-700 mt-0.5">{log.details}</div>
                       <div className="text-[10px] text-slate-400 mt-0.5">By {log.userName || 'System'} ({log.userRole || 'admin'})</div>
@@ -643,7 +647,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       </div>
                       <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-1.5">
                         <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                        <span>{visit.visitTime || '10:00 AM'}</span>
+                        <span className="font-semibold text-slate-700">
+                          {formatTime12hLabel(visit.visitTime, '10:00 AM')} IST
+                        </span>
                         <span>•</span>
                         <span>{visit.siteAddress}</span>
                       </div>
@@ -658,6 +664,74 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Recent Leads (Added On IST Timestamp) */}
+      {role !== 'customer' && (
+        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+          <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Users className="w-4 h-4 text-blue-600" />
+                Recent Leads
+              </h2>
+              <p className="text-xs text-slate-500">
+                Latest opportunities sorted newest first (IST)
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('leads')}
+              className="text-xs font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-1 cursor-pointer"
+            >
+              View All Leads <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {data?.recentLeads && data.recentLeads.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {data.recentLeads.map((lead) => (
+                <button
+                  key={lead.id}
+                  type="button"
+                  onClick={() => onNavigateTab('leads')}
+                  className="text-left p-3.5 rounded-xl border border-slate-200 bg-slate-50/50 hover:bg-blue-50/40 hover:border-blue-300 transition-all space-y-2 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-bold text-blue-700">
+                      {lead.leadNumber}
+                    </span>
+                    <StatusBadge status={lead.status} size="sm" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-slate-900 truncate">
+                      {lead.customerName}
+                    </div>
+                    <div className="text-[11px] text-slate-600 flex items-center gap-1 mt-0.5 truncate">
+                      <Building className="w-3 h-3 text-slate-400 shrink-0" />
+                      <span className="truncate">
+                        {lead.projectName} • {lead.projectLocation}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="pt-2 border-t border-slate-200/80 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1 text-slate-600 font-mono tabular-nums">
+                      <Clock className="w-3 h-3 text-blue-500 shrink-0" />
+                      Added {formatIstDateTimeShort(lead.createdAt)}
+                    </span>
+                    <span className="text-slate-500 truncate max-w-[100px]">
+                      {lead.requiredLiftQty} {lead.requiredLiftQty > 1 ? 'Lifts' : 'Lift'}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="py-8 text-center text-xs text-slate-400">
+              No recent leads yet. Click &ldquo;Add Lead&rdquo; to capture your first enquiry.
+            </div>
+          )}
         </div>
       )}
 

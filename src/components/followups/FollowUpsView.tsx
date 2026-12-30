@@ -15,9 +15,11 @@ import {
   Check,
   Trash2,
 } from 'lucide-react';
-import { api, formatDate } from '../../lib/api.ts';
+import { api, formatDate, formatDateTime } from '../../lib/api.ts';
+import { formatTime12hLabel, getIstTodayIso } from '../../lib/dateTime.ts';
 import { FollowUp, Lead, Quotation, User } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
+import { IstTimePicker } from '../common/IstTimePicker.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 
@@ -48,7 +50,7 @@ export const FollowUpsView: React.FC = () => {
     customerName: '',
     projectName: '',
     assignedUserId: '',
-    dueDate: new Date().toISOString().split('T')[0],
+    dueDate: getIstTodayIso(),
     dueTime: '11:00 AM',
     followUpNotes: '',
     nextAction: 'Call customer to discuss technical requirements',
@@ -58,7 +60,7 @@ export const FollowUpsView: React.FC = () => {
   const [completeData, setCompleteData] = useState({
     completedNotes: '',
     scheduleNext: true,
-    nextDueDate: new Date(Date.now() + 4 * 86400000).toISOString().split('T')[0],
+    nextDueDate: getIstTodayIso(new Date(Date.now() + 4 * 86400000)),
     nextDueTime: '11:00 AM',
     nextNotes: 'Follow-up discussion on revised commercial offer',
     nextNextAction: 'Submit revised proposal',
@@ -97,7 +99,7 @@ export const FollowUpsView: React.FC = () => {
       customerName: firstLead ? firstLead.customerName : '',
       projectName: firstLead ? firstLead.projectName : '',
       assignedUserId: user?.id ? String(user.id) : '',
-      dueDate: new Date().toISOString().split('T')[0],
+      dueDate: getIstTodayIso(),
       dueTime: '11:00 AM',
       followUpNotes: 'Call customer to review elevator hoistway details.',
       nextAction: 'Schedule technical site inspection',
@@ -163,7 +165,7 @@ export const FollowUpsView: React.FC = () => {
     setCompleteData({
       completedNotes: 'Spoke with client. Discussed elevator speed and cabin finishes.',
       scheduleNext: true,
-      nextDueDate: new Date(Date.now() + 4 * 86400000).toISOString().split('T')[0],
+      nextDueDate: getIstTodayIso(new Date(Date.now() + 4 * 86400000)),
       nextDueTime: '11:00 AM',
       nextNotes: `Next follow-up for ${task.projectName}`,
       nextNextAction: 'Finalize quotation proposal',
@@ -404,7 +406,7 @@ export const FollowUpsView: React.FC = () => {
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
                   <Calendar className="w-3.5 h-3.5 text-slate-400" />
                   <span>{formatDate(task.dueDate)}</span>
-                  {task.dueTime && <span>• {task.dueTime}</span>}
+                  {task.dueTime && <span>• {formatTime12hLabel(task.dueTime, '11:00 AM')} IST</span>}
                 </div>
               </div>
 
@@ -430,7 +432,12 @@ export const FollowUpsView: React.FC = () => {
                 )}
               </div>
 
-              <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+              <div className="pt-2 border-t border-slate-100 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+                  <span>Created: {formatDateTime(task.createdAt)}</span>
+                  {task.updatedAt && <span>Updated: {formatDateTime(task.updatedAt)}</span>}
+                </div>
+                <div className="flex items-center justify-between">
                 <span className="text-slate-500 text-[11px]">
                   Assigned: <strong>{task.assignedUser?.name || 'Executive'}</strong>
                 </span>
@@ -451,6 +458,7 @@ export const FollowUpsView: React.FC = () => {
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
+                </div>
                 </div>
               </div>
             </div>
@@ -540,13 +548,14 @@ export const FollowUpsView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Due Time</label>
-                  <input
-                    type="text"
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Due Time (HH:MM AM/PM IST)
+                  </label>
+                  <IstTimePicker
                     value={formData.dueTime}
-                    onChange={(e) => setFormData({ ...formData, dueTime: e.target.value })}
-                    placeholder="e.g. 11:30 AM"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                    onChange={(val) => setFormData({ ...formData, dueTime: val })}
+                    defaultValue="11:00 AM"
+                    ariaLabel="Follow-up due time in IST"
                   />
                 </div>
               </div>
@@ -669,12 +678,15 @@ export const FollowUpsView: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">Next Due Time</label>
-                        <input
-                          type="text"
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Next Due Time (IST)
+                        </label>
+                        <IstTimePicker
+                          compact
                           value={completeData.nextDueTime}
-                          onChange={(e) => setCompleteData({ ...completeData, nextDueTime: e.target.value })}
-                          className="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white"
+                          onChange={(val) => setCompleteData({ ...completeData, nextDueTime: val })}
+                          defaultValue="11:00 AM"
+                          ariaLabel="Next follow-up time in IST"
                         />
                       </div>
                     </div>

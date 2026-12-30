@@ -28,6 +28,7 @@ import {
   AmcContract,
 } from '../types/crm.ts';
 import { getVisitorIdHint, getVisitorSessionIdHint } from './visitorTracker.ts';
+import { formatIstDate, formatIstDateTime } from './dateTime.ts';
 
 const TOKEN_KEY = 'elevator_crm_token';
 const SESSION_KEY = 'elevator_crm_session_id';
@@ -72,36 +73,11 @@ export function formatCurrency(amount?: number | null, currency: string = 'INR')
 }
 
 export function formatDate(dateStr?: string | null): string {
-  if (!dateStr) return '—';
-  try {
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
-    return d.toLocaleDateString('en-IN', {
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-    });
-  } catch {
-    return dateStr;
-  }
+  return formatIstDate(dateStr);
 }
 
 export function formatDateTime(dateStr?: string | null): string {
-  if (!dateStr) return '—';
-  try {
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
-    return d.toLocaleString('en-IN', {
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-  } catch {
-    return dateStr;
-  }
+  return formatIstDateTime(dateStr);
 }
 
 export function formatDuration(seconds: number): string {

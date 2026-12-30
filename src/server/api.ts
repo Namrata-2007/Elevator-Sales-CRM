@@ -42,6 +42,7 @@ import {
   AuthRequest,
 } from '../middleware/auth.ts';
 import { verifyPassword, hashPassword, generateSessionId } from '../lib/auth-security.ts';
+import { formatTime12hLabel, getIstDayStart, getIstTodayIso } from '../lib/dateTime.ts';
 import { UserRole, isOwnerRole, isClientRole } from '../types/crm.ts';
 import { analyticsRouter } from './analytics-api.ts';
 import {
@@ -1623,8 +1624,8 @@ apiRouter.patch(
 
 apiRouter.get('/dashboard/metrics', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
-    const today = new Date().toISOString().split('T')[0];
-    const todayStart = new Date(`${today}T00:00:00.000Z`);
+    const today = getIstTodayIso();
+    const todayStart = getIstDayStart(today);
     const userRole = req.user?.role || 'executive';
     const userId = req.user?.id || 0;
 
@@ -1733,7 +1734,7 @@ apiRouter.get('/dashboard/metrics', requireAuth, requireStaff, async (req: AuthR
         { $group: { _id: '$status', count: { $sum: 1 } } },
         { $project: { _id: 0, status: '$_id', count: 1 } },
       ]),
-      Lead.find(leadFilter).sort({ createdAt: -1 }).limit(5).lean(),
+      Lead.find(leadFilter).sort({ createdAt: -1, id: -1 }).limit(5).lean(),
       FollowUp.find({ ...followUpFilter, status: 'Pending' })
         .sort({ dueDate: 1 })
         .limit(5)
@@ -1783,6 +1784,10 @@ apiRouter.get('/dashboard/metrics', requireAuth, requireStaff, async (req: AuthR
       recentAudit = docs.map((d) => cleanDoc(d));
     }
 
+    const recentLeadUserMap = await getUserSummaryMap(
+      recentLeadsDocs.flatMap((l) => [l.assignedUserId, l.createdById])
+    );
+
     res.json({
       role: userRole,
       metrics: {
@@ -1804,7 +1809,17 @@ apiRouter.get('/dashboard/metrics', requireAuth, requireStaff, async (req: AuthR
         quotesAwaitingApproval: quotationStats.underApproval,
       },
       statusDistribution: statusDist,
-      recentLeads: recentLeadsDocs.map((d) => cleanDoc(d)),
+      recentLeads: recentLeadsDocs.map((d) => {
+        const assigned = d.assignedUserId ? recentLeadUserMap.get(d.assignedUserId) : undefined;
+        const creator = d.createdById ? recentLeadUserMap.get(d.createdById) : undefined;
+        return {
+          ...cleanDoc(d),
+          createdByName: d.createdByName || creator?.name || null,
+          assignedUser: assigned
+            ? { id: assigned.id, name: assigned.name, email: assigned.email, role: assigned.role }
+            : null,
+        };
+      }),
       upcomingFollowUps: upcomingFollowUpsDocs.map((d) => cleanDoc(d)),
       todayVisits: todayVisitsDocs.map((d) => cleanDoc(d)),
       assignedEnquiries,
@@ -1881,15 +1896,19 @@ apiRouter.get('/leads', requireAuth, requireStaff, async (req: AuthRequest, res:
       sort === 'customerName' ? 'customerName' : sort === 'status' ? 'status' : 'createdAt';
 
     const docs = await Lead.find(filter)
-      .sort({ [sortField]: sortDir })
+      .sort({ [sortField]: sortDir, id: -1 })
       .lean();
-    const userMap = await getUserSummaryMap(docs.map((l) => l.assignedUserId));
+    const userMap = await getUserSummaryMap(
+      docs.flatMap((l) => [l.assignedUserId, l.createdById])
+    );
 
     res.json(
       docs.map((l) => {
         const u = l.assignedUserId ? userMap.get(l.assignedUserId) : undefined;
+        const creator = l.createdById ? userMap.get(l.createdById) : undefined;
         return {
           ...cleanDoc(l),
+          createdByName: l.createdByName || creator?.name || null,
           assignedUser: u
             ? { id: u.id, name: u.name, email: u.email, role: u.role }
             : null,
@@ -1941,16 +1960,43 @@ apiRouter.get('/leads/:id', requireAuth, requireStaff, async (req: AuthRequest, 
       }
     }
 
-    const [visits, enqs, quotes, flws, calls] = await Promise.all([
+    const [visits, enqs, quotes, flws, calls, leadUsers] = await Promise.all([
       SiteVisit.find({ leadId }).sort({ visitDate: -1 }).lean(),
       Enquiry.find({ leadId }).sort({ createdAt: -1 }).lean(),
       Quotation.find({ leadId }).sort({ createdAt: -1 }).lean(),
       FollowUp.find({ leadId }).sort({ dueDate: -1 }).lean(),
       CallLog.find({ leadId }).sort({ createdAt: -1 }).lean(),
+      getUserSummaryMap([lead.assignedUserId, lead.createdById]),
     ]);
+
+    const assigned = lead.assignedUserId ? leadUsers.get(lead.assignedUserId) : undefined;
+    const creator = lead.createdById ? leadUsers.get(lead.createdById) : undefined;
+    const createdByName = lead.createdByName || creator?.name || 'System';
+    const rawActivity = Array.isArray(lead.activityLog) ? lead.activityLog : [];
+    const hasCreatedEntry = rawActivity.some(
+      (entry) => entry && String(entry.action || '').toLowerCase() === 'lead created'
+    );
+    const activityLog = hasCreatedEntry
+      ? rawActivity
+      : [
+          {
+            action: 'Lead created',
+            details: `${lead.leadNumber} added for ${lead.customerName} (${lead.projectName})`,
+            timestamp: lead.createdAt || new Date(),
+            userId: lead.createdById ?? null,
+            userName: createdByName,
+            userRole: creator?.role ?? null,
+          },
+          ...rawActivity,
+        ];
 
     res.json({
       ...cleanDoc(lead),
+      createdByName,
+      assignedUser: assigned
+        ? { id: assigned.id, name: assigned.name, email: assigned.email, role: assigned.role }
+        : null,
+      activityLog,
       siteVisits: visits.map((v) => cleanDoc(v)),
       enquiries: enqs.map((e) => cleanDoc(e)),
       quotations: quotes.map((q) => cleanDoc(q)),
@@ -1988,6 +2034,9 @@ apiRouter.post(
       let newLeadDoc: any = null;
       let lastCreateErr: any = null;
 
+      const createdAt = new Date();
+      const creatorName = req.user?.name || req.user?.email || 'System';
+
       // Retry cleanly if counter sequence falls behind pre-seeded/imported leads
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -2013,6 +2062,19 @@ apiRouter.post(
             nextFollowUpDate: data.nextFollowUpDate,
             notes: data.notes,
             createdById: req.user?.id ?? null,
+            createdByName: creatorName,
+            createdAt,
+            updatedAt: createdAt,
+            activityLog: [
+              {
+                action: 'Lead created',
+                details: `${leadNumber} added for ${data.customerName} (${data.projectName})`,
+                timestamp: createdAt,
+                userId: req.user?.id ?? null,
+                userName: creatorName,
+                userRole: req.user?.role ?? null,
+              },
+            ],
           });
           break;
         } catch (err: any) {
@@ -2202,9 +2264,30 @@ apiRouter.patch(
         updateFields.notes = body.notes ? String(body.notes).trim() || null : null;
       }
 
+      const now = new Date();
+      const actorName = req.user?.name || req.user?.email || 'System';
+      const nextStatus = body.status ? String(body.status).trim() : null;
+      const activityEntry = {
+        action:
+          nextStatus && nextStatus !== lead.status
+            ? `Status changed to ${nextStatus}`
+            : 'Lead updated',
+        details:
+          nextStatus && nextStatus !== lead.status
+            ? `Moved from ${lead.status} to ${nextStatus}`
+            : `Updated lead details (${lead.leadNumber})`,
+        timestamp: now,
+        userId: req.user?.id ?? null,
+        userName: actorName,
+        userRole: req.user?.role ?? null,
+      };
+
       const updated = await Lead.findOneAndUpdate(
         { id: leadId },
-        { $set: updateFields },
+        {
+          $set: { ...updateFields, updatedAt: now },
+          $push: { activityLog: activityEntry },
+        },
         { new: true }
       ).lean();
 
@@ -2293,7 +2376,7 @@ apiRouter.post(
 
       const enquiryNumber = await generateCode('ENQ', 'enquiries');
       const newEnqId = await getNextSequence('enquiries');
-      const today = new Date().toISOString().split('T')[0];
+      const today = getIstTodayIso();
 
       const newEnquiryDoc = await Enquiry.create({
         id: newEnqId,
@@ -2397,12 +2480,24 @@ apiRouter.post(
         callDuration,
         discussionNotes,
         nextCallbackDate,
+        nextCallbackTime,
       } = req.body;
 
       const parsedLeadId = parseOptionalInt(leadId);
       const safeCustomerName = typeof customerName === 'string' ? customerName.trim() : '';
       const safeMobile = typeof mobileNumber === 'string' ? mobileNumber.trim() : '';
       const safeOutcome = typeof callOutcome === 'string' ? callOutcome.trim() : '';
+      const safeCallbackDate =
+        nextCallbackDate && String(nextCallbackDate).trim()
+          ? String(nextCallbackDate).trim()
+          : null;
+      const safeCallbackTime =
+        safeCallbackDate
+          ? formatTime12hLabel(
+              nextCallbackTime ? String(nextCallbackTime).trim() : null,
+              '11:00 AM'
+            )
+          : null;
 
       if (!safeCustomerName || !safeMobile || !safeOutcome) {
         return res
@@ -2423,13 +2518,11 @@ apiRouter.post(
           discussionNotes && String(discussionNotes).trim()
             ? String(discussionNotes).trim()
             : null,
-        nextCallbackDate:
-          nextCallbackDate && String(nextCallbackDate).trim()
-            ? String(nextCallbackDate).trim()
-            : null,
+        nextCallbackDate: safeCallbackDate,
+        nextCallbackTime: safeCallbackTime,
       });
 
-      if (nextCallbackDate && String(nextCallbackDate).trim()) {
+      if (safeCallbackDate) {
         const flwCode = await generateCode('FLW', 'follow_ups');
         const flwId = await getNextSequence('follow_ups');
         await FollowUp.create({
@@ -2439,8 +2532,8 @@ apiRouter.post(
           customerName: safeCustomerName,
           projectName: 'Telecalling Callback',
           assignedUserId: req.user?.id ?? null,
-          dueDate: String(nextCallbackDate).trim(),
-          dueTime: '11:00 AM',
+          dueDate: safeCallbackDate,
+          dueTime: safeCallbackTime || '11:00 AM',
           followUpNotes: `Telecalling callback: ${safeOutcome} - ${discussionNotes || ''}`,
           nextAction: 'Customer requested follow-up call',
           status: 'Pending',
@@ -2731,7 +2824,7 @@ apiRouter.post(
 
       const enquiryNumber = await generateCode('ENQ', 'enquiries');
       const id = await getNextSequence('enquiries');
-      const today = new Date().toISOString().split('T')[0];
+      const today = getIstTodayIso();
 
       const enq = await Enquiry.create({
         id,
@@ -3075,7 +3168,7 @@ apiRouter.post(
 
       const quotationNumber = await generateCode('QT', 'quotations');
       const id = await getNextSequence('quotations');
-      const today = new Date().toISOString().split('T')[0];
+      const today = getIstTodayIso();
       const parsedEnquiryId = parseOptionalInt(body.enquiryId);
 
       const quoteDoc = await Quotation.create({
@@ -3366,7 +3459,7 @@ apiRouter.delete(
 
 apiRouter.get('/follow-ups', requireAuth, requireStaff, async (req: AuthRequest, res: Response) => {
   try {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getIstTodayIso();
     const userRole = req.user?.role;
     const userId = req.user?.id || 0;
 
@@ -4022,9 +4115,10 @@ apiRouter.get(
   async (_req: AuthRequest, res: Response) => {
     try {
       await expireStaleSessions();
-      const today = new Date().toISOString().split('T')[0];
-      const bounds = getUtcDayBounds(today)!;
-      const todayRange = { $gte: bounds.start, $lte: bounds.end };
+      const today = getIstTodayIso();
+      const istStart = getIstDayStart(today);
+      const istEnd = new Date(istStart.getTime() + 86400000 - 1);
+      const todayRange = { $gte: istStart, $lte: istEnd };
 
       const [
         totalRegisteredUsers,
@@ -5100,9 +5194,12 @@ const amcElevatorSchema = z.object({
 
 const amcServiceVisitInputSchema = z.object({
   visitDate: z.string().trim().min(8).max(30),
+  visitTime: z.string().trim().max(30).optional().nullable(),
   status: z.enum(['Scheduled', 'Completed', 'Missed']).default('Scheduled'),
   technicianName: z.string().trim().max(120).optional().nullable(),
   remarks: z.string().trim().max(1000).optional().nullable(),
+  createdAt: z.string().optional().nullable(),
+  updatedAt: z.string().optional().nullable(),
 });
 
 const optionalNullablePositiveInt = z.preprocess((val) => {
@@ -5132,6 +5229,7 @@ const createAmcSchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Start date must be YYYY-MM-DD.'),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'End date must be YYYY-MM-DD.'),
   serviceFrequency: z.enum(['Monthly', 'Bi-Monthly', 'Quarterly']).default('Monthly'),
+  defaultServiceTime: z.string().trim().max(30).optional().nullable(),
   annualValue: z.coerce.number().min(0, 'Annual value must be non-negative.'),
   gstRate: z.coerce.number().min(0).max(50).optional(),
   paymentStatus: z
@@ -5156,6 +5254,7 @@ const updateAmcSchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   serviceFrequency: z.enum(['Monthly', 'Bi-Monthly', 'Quarterly']).optional(),
+  defaultServiceTime: z.string().trim().max(30).optional().nullable(),
   annualValue: z.coerce.number().min(0).optional(),
   gstRate: z.coerce.number().min(0).max(50).optional(),
   paymentStatus: z.enum(['Paid', 'Pending', 'Partially Paid', 'Overdue']).optional(),
@@ -5226,16 +5325,22 @@ function generateScheduledServices(
   startDate: string,
   endDate: string,
   frequency: 'Monthly' | 'Bi-Monthly' | 'Quarterly',
-  technicianName?: string | null
+  technicianName?: string | null,
+  visitTime?: string | null
 ) {
   const stepMonths = frequency === 'Monthly' ? 1 : frequency === 'Bi-Monthly' ? 2 : 3;
   const start = parseIsoDateUtc(startDate);
   const end = parseIsoDateUtc(endDate);
+  const normalizedTime = formatTime12hLabel(visitTime, '10:00 AM');
+  const now = new Date();
   const visits: Array<{
     visitDate: string;
+    visitTime: string;
     status: 'Scheduled';
     technicianName: string | null;
     remarks: string | null;
+    createdAt: Date;
+    updatedAt: Date;
   }> = [];
 
   for (let i = 0; i < 24; i++) {
@@ -5243,18 +5348,24 @@ function generateScheduledServices(
     if (visit.getTime() > end.getTime()) break;
     visits.push({
       visitDate: formatIsoDate(visit),
+      visitTime: normalizedTime,
       status: 'Scheduled',
       technicianName: technicianName || null,
       remarks: null,
+      createdAt: now,
+      updatedAt: now,
     });
   }
 
   if (visits.length === 0) {
     visits.push({
       visitDate: startDate,
+      visitTime: normalizedTime,
       status: 'Scheduled',
       technicianName: technicianName || null,
       remarks: null,
+      createdAt: now,
+      updatedAt: now,
     });
   }
 
@@ -5422,11 +5533,13 @@ apiRouter.post('/amc', requireAuth, requireStaff, async (req: AuthRequest, res: 
       engineerName = eng?.name || null;
     }
 
+    const normalizedServiceTime = formatTime12hLabel(data.defaultServiceTime, '10:00 AM');
     const scheduledServices = generateScheduledServices(
       data.startDate,
       data.endDate,
       data.serviceFrequency,
-      engineerName
+      engineerName,
+      normalizedServiceTime
     );
 
     const created = await AmcContract.create({
@@ -5445,6 +5558,7 @@ apiRouter.post('/amc', requireAuth, requireStaff, async (req: AuthRequest, res: 
       startDate: data.startDate,
       endDate: data.endDate,
       serviceFrequency: data.serviceFrequency,
+      defaultServiceTime: normalizedServiceTime,
       annualValue: amounts.annualValue,
       gstAmount: amounts.gstAmount,
       totalAmount: amounts.totalAmount,
@@ -5526,10 +5640,27 @@ apiRouter.patch('/amc/:id', requireAuth, requireStaff, async (req: AuthRequest, 
     if (data.startDate !== undefined) updates.startDate = data.startDate;
     if (data.endDate !== undefined) updates.endDate = data.endDate;
     if (data.serviceFrequency !== undefined) updates.serviceFrequency = data.serviceFrequency;
+    if (data.defaultServiceTime !== undefined) {
+      updates.defaultServiceTime = formatTime12hLabel(data.defaultServiceTime, '10:00 AM');
+    }
     if (data.paymentStatus !== undefined) updates.paymentStatus = data.paymentStatus;
     if (data.assignedEngineerId !== undefined) updates.assignedEngineerId = data.assignedEngineerId;
     if (data.assignedExecutiveId !== undefined) updates.assignedExecutiveId = data.assignedExecutiveId;
-    if (data.scheduledServices !== undefined) updates.scheduledServices = data.scheduledServices;
+    if (data.scheduledServices !== undefined) {
+      const now = new Date();
+      updates.scheduledServices = data.scheduledServices.map((visit) => {
+        const parsedCreated = visit.createdAt ? new Date(visit.createdAt) : null;
+        return {
+          visitDate: visit.visitDate,
+          visitTime: formatTime12hLabel(visit.visitTime, existing.defaultServiceTime || '10:00 AM'),
+          status: visit.status,
+          technicianName: visit.technicianName ?? null,
+          remarks: visit.remarks ?? null,
+          createdAt: parsedCreated && !isNaN(parsedCreated.getTime()) ? parsedCreated : now,
+          updatedAt: now,
+        };
+      });
+    }
     if (data.notes !== undefined) updates.notes = data.notes;
 
     const effectiveStart = updates.startDate ?? existing.startDate;
@@ -5636,11 +5767,13 @@ apiRouter.post('/amc/:id/renew', requireAuth, requireStaff, async (req: AuthRequ
       engineerName = eng?.name || null;
     }
 
+    const renewedServiceTime = formatTime12hLabel(oldContract.defaultServiceTime, '10:00 AM');
     const scheduledServices = generateScheduledServices(
       startDate,
       endDate,
       serviceFrequency,
-      engineerName
+      engineerName,
+      renewedServiceTime
     );
 
     const renewedDoc = await AmcContract.create({
@@ -5659,6 +5792,7 @@ apiRouter.post('/amc/:id/renew', requireAuth, requireStaff, async (req: AuthRequ
       startDate,
       endDate,
       serviceFrequency,
+      defaultServiceTime: renewedServiceTime,
       annualValue: amounts.annualValue,
       gstAmount: amounts.gstAmount,
       totalAmount: amounts.totalAmount,

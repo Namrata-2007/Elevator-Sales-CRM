@@ -23,7 +23,8 @@ import {
   Wrench,
   AlertCircle,
 } from 'lucide-react';
-import { api, formatCurrency, formatDate } from '../../lib/api.ts';
+import { api, formatCurrency, formatDate, formatDateTime } from '../../lib/api.ts';
+import { getIstTodayIso } from '../../lib/dateTime.ts';
 import {
   Quotation,
   QuotationRevision,
@@ -100,9 +101,9 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
     numberOfLifts: 1,
     quotationAmount: '',
     currency: 'INR',
-    quotationDate: new Date().toISOString().split('T')[0],
-    submissionDate: new Date().toISOString().split('T')[0],
-    validUntil: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
+    quotationDate: getIstTodayIso(),
+    submissionDate: getIstTodayIso(),
+    validUntil: getIstTodayIso(new Date(Date.now() + 30 * 86400000)),
     assignedUserId: '',
     status: 'Draft' as QuotationStatus,
     notes: '',
@@ -166,9 +167,9 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
       numberOfLifts: targetEnq ? targetEnq.liftQuantity : 1,
       quotationAmount: targetEnq?.expectedBudget ? String(targetEnq.expectedBudget) : '1850000',
       currency: 'INR',
-      quotationDate: new Date().toISOString().split('T')[0],
-      submissionDate: new Date().toISOString().split('T')[0],
-      validUntil: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
+      quotationDate: getIstTodayIso(),
+      submissionDate: getIstTodayIso(),
+      validUntil: getIstTodayIso(new Date(Date.now() + 30 * 86400000)),
       assignedUserId: user?.id ? String(user.id) : '',
       status: 'Draft',
       notes: targetEnq
@@ -938,19 +939,39 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
                     <span className="text-slate-400">Valid Until: </span>
                     <strong className="text-slate-700">{formatDate(viewingQuote.validUntil)}</strong>
                   </div>
+                  <div className="text-[10px] font-mono text-slate-500 pt-0.5">
+                    Created: {formatDateTime(viewingQuote.createdAt)}
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-500">
+                    Updated: {formatDateTime(viewingQuote.updatedAt || viewingQuote.createdAt)}
+                  </div>
                 </div>
               </div>
 
               {viewingQuote.notes && (
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                  <div className="text-[10px] uppercase font-bold text-slate-400 mb-1">Scope of Proposal</div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-[10px] uppercase font-bold text-slate-400">
+                      Scope of Proposal
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      Updated {formatDateTime(viewingQuote.updatedAt || viewingQuote.createdAt)}
+                    </span>
+                  </div>
                   <div className="text-slate-800 whitespace-pre-wrap">{viewingQuote.notes}</div>
                 </div>
               )}
 
               {viewingQuote.customerFeedback && (
                 <div className="p-3 bg-blue-50/60 rounded-xl border border-blue-200">
-                  <div className="text-[10px] uppercase font-bold text-blue-900 mb-1">Customer Feedback</div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-[10px] uppercase font-bold text-blue-900">
+                      Customer Feedback
+                    </span>
+                    <span className="text-[10px] font-mono text-blue-700/80">
+                      Updated {formatDateTime(viewingQuote.updatedAt || viewingQuote.createdAt)}
+                    </span>
+                  </div>
                   <div className="text-blue-900">{viewingQuote.customerFeedback}</div>
                 </div>
               )}
@@ -967,7 +988,12 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
                         <div>
                           <div className="flex items-center gap-2">
                             <span className="font-mono font-bold text-blue-700">Revision R{rev.revisionNumber}</span>
-                            <span className="text-slate-400 text-[11px]">• {formatDate(rev.createdAt)}</span>
+                            <span className="text-slate-400 text-[11px] font-mono">• {formatDateTime(rev.createdAt)}</span>
+                            {rev.updatedAt && rev.updatedAt !== rev.createdAt && (
+                              <span className="text-slate-400 text-[10px] font-mono">
+                                (Updated {formatDateTime(rev.updatedAt)})
+                              </span>
+                            )}
                             {rev.createdBy && (
                               <span className="text-slate-400 text-[11px]">by {rev.createdBy}</span>
                             )}

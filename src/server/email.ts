@@ -7,6 +7,7 @@ import {
   isSmtpConfigured,
   isValidEmailAddress,
 } from '../lib/mailer.ts';
+import { formatIstDateTime } from '../lib/dateTime.ts';
 
 export interface EmailDeliveryResult {
   sent: boolean;
@@ -92,10 +93,7 @@ function getFromAddress(companyName: string): string {
 }
 
 function formatDate(d?: Date | string | null): string {
-  if (!d) return new Date().toLocaleDateString('en-IN', { dateStyle: 'medium' });
-  const parsed = new Date(d);
-  if (Number.isNaN(parsed.getTime())) return String(d);
-  return parsed.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+  return formatIstDateTime(d || new Date());
 }
 
 function buildSpecsRowsHtml(project: ProjectEmailPayload): string {

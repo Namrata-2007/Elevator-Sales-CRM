@@ -1,4 +1,5 @@
 import nodemailer, { type Transporter } from 'nodemailer';
+import { formatIstDateTime } from './dateTime.ts';
 
 export interface MailResult {
   sent: boolean;
@@ -778,7 +779,7 @@ export async function sendTestSmtpEmail(params: {
 }): Promise<MailResult> {
   const companyName = params.companyName || 'Skyward Elevators Pvt. Ltd.';
   const status = await getSmtpStatusAsync();
-  const timestamp = new Date().toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+  const timestamp = formatIstDateTime(new Date());
   const subject = `SMTP Test Email — ${companyName} CRM`;
 
   const html = wrapEmailLayout({

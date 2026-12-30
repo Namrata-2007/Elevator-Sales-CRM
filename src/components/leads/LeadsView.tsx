@@ -18,8 +18,16 @@ import {
   X,
   FileSpreadsheet,
   CheckCircle2,
+  Clock,
+  History,
 } from 'lucide-react';
-import { api, formatCurrency, formatDate } from '../../lib/api.ts';
+import { api, formatCurrency, formatDate, formatDateTime } from '../../lib/api.ts';
+import {
+  formatIstDateTimeAt,
+  formatIstDateTimeShort,
+  formatTime12hLabel,
+  getIstTodayIso,
+} from '../../lib/dateTime.ts';
 import { Lead, User, LeadStatus, LeadSource, BuildingType } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
 import { DateRangeFilter, DateRangeValue } from '../common/DateRangeFilter.tsx';
@@ -189,7 +197,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       estimatedBudget: '',
       assignedUserId: user?.id ? String(user.id) : '',
       status: 'New',
-      nextFollowUpDate: new Date().toISOString().split('T')[0],
+      nextFollowUpDate: getIstTodayIso(),
       notes: '',
     });
     setIsCreateOpen(true);
@@ -480,20 +488,21 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                 <th className="py-3 px-4">Source / Location</th>
                 <th className="py-3 px-4">Status</th>
                 <th className="py-3 px-4">Assigned To</th>
+                <th className="py-3 px-4 whitespace-nowrap">Created Date &amp; Time</th>
                 <th className="py-3 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading && leadsList.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-400">
+                  <td colSpan={9} className="py-12 text-center text-slate-400">
                     <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-blue-600" />
                     Fetching database records...
                   </td>
                 </tr>
               ) : leadsList.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-400">
+                  <td colSpan={9} className="py-12 text-center text-slate-400">
                     No leads found matching current filters.
                   </td>
                 </tr>
@@ -559,6 +568,15 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                           {formatDate(lead.nextFollowUpDate)}
                         </div>
                       )}
+                    </td>
+                    <td className="py-3.5 px-4 whitespace-nowrap">
+                      <div className="flex items-center gap-1.5 text-slate-800 font-mono text-[11px] font-medium tabular-nums">
+                        <Clock className="w-3 h-3 text-blue-500 shrink-0" />
+                        <span>{formatIstDateTimeShort(lead.createdAt)}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5 pl-4.5">
+                        IST{lead.createdByName ? ` • ${lead.createdByName}` : ''}
+                      </div>
                     </td>
                     <td className="py-3.5 px-4 text-right" onClick={(e) => e.stopPropagation()}>
                       <div className="flex items-center justify-end gap-1">
@@ -922,6 +940,16 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                 <div className="text-xs text-slate-500">
                   {selectedLead.projectName} • {selectedLead.projectLocation}
                 </div>
+                <div className="inline-flex items-center gap-1.5 mt-2 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] text-slate-700 font-medium">
+                  <Clock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  <span>
+                    Lead added on{' '}
+                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                      {formatIstDateTimeAt(selectedLead.createdAt)}
+                    </span>
+                    {selectedLead.createdByName ? ` by ${selectedLead.createdByName}` : ''}
+                  </span>
+                </div>
               </div>
               <button
                 onClick={() => setSelectedLead(null)}
@@ -990,17 +1018,87 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Created Date</span>
-                  <span className="font-semibold text-slate-900">{formatDate(selectedLead.createdAt)}</span>
+                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Created At (IST)</span>
+                  <span className="font-semibold text-slate-900 font-mono text-[11px]">
+                    {formatDateTime(selectedLead.createdAt)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Updated At (IST)</span>
+                  <span className="font-semibold text-slate-900 font-mono text-[11px]">
+                    {formatDateTime(selectedLead.updatedAt || selectedLead.createdAt)}
+                  </span>
                 </div>
               </div>
 
               {selectedLead.notes && (
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                  <div className="text-[10px] uppercase font-bold text-slate-400 mb-1">Notes & Specifications</div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-[10px] uppercase font-bold text-slate-400">
+                      Notes & Specifications
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      Updated {formatDateTime(selectedLead.updatedAt || selectedLead.createdAt)}
+                    </span>
+                  </div>
                   <div className="text-slate-700 whitespace-pre-wrap">{selectedLead.notes}</div>
                 </div>
               )}
+
+              {/* Activity Timeline */}
+              <div className="space-y-2.5">
+                <h3 className="font-bold text-slate-900 text-sm border-b pb-1 flex items-center gap-1.5">
+                  <History className="w-4 h-4 text-blue-600" />
+                  Activity Timeline
+                </h3>
+                {(() => {
+                  const entries =
+                    selectedLead.activityLog && selectedLead.activityLog.length > 0
+                      ? [...selectedLead.activityLog].sort(
+                          (a, b) =>
+                            new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+                        )
+                      : [
+                          {
+                            action: 'Lead created',
+                            details: `${selectedLead.leadNumber} added for ${selectedLead.customerName} (${selectedLead.projectName})`,
+                            timestamp: selectedLead.createdAt,
+                            userName: selectedLead.createdByName || 'System',
+                          },
+                        ];
+                  return (
+                    <div className="relative border-l-2 border-blue-100 ml-2 pl-4 space-y-3 py-1">
+                      {entries.map((entry, idx) => (
+                        <div key={`${entry.action}-${entry.timestamp}-${idx}`} className="relative">
+                          <span
+                            className={`absolute -left-[21px] top-1.5 w-2.5 h-2.5 rounded-full border-2 border-white ${
+                              entry.action.toLowerCase() === 'lead created'
+                                ? 'bg-emerald-500 ring-2 ring-emerald-100'
+                                : 'bg-blue-500 ring-2 ring-blue-100'
+                            }`}
+                          />
+                          <div className="p-2.5 rounded-lg border border-slate-200 bg-white">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-slate-900">{entry.action}</span>
+                              <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+                                {formatIstDateTimeShort(entry.timestamp)} IST
+                              </span>
+                            </div>
+                            {entry.details && (
+                              <div className="text-[11px] text-slate-600 mt-0.5">
+                                {entry.details}
+                              </div>
+                            )}
+                            <div className="text-[10px] text-slate-400 mt-1">
+                              By <span className="font-medium text-slate-600">{entry.userName || 'System'}</span>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </div>
 
               {/* Complete Linked History Tabs/Sections */}
               <div className="space-y-4">
@@ -1022,7 +1120,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                         </div>
                         <div className="text-slate-600 mt-1">{v.visitPurpose}</div>
                         <div className="text-[11px] text-slate-400 mt-0.5">
-                          Date: {v.visitDate} {v.visitTime} • Address: {v.siteAddress}
+                          {formatDate(v.visitDate)} · {formatTime12hLabel(v.visitTime, '10:00 AM')} IST • Address: {v.siteAddress}
                         </div>
                       </div>
                     ))

@@ -12,7 +12,8 @@ import {
   Clock,
 } from 'lucide-react';
 import { AmcContract, CompanySettings } from '../../types/crm.ts';
-import { api, formatCurrency, formatDate } from '../../lib/api.ts';
+import { api, formatCurrency, formatDate, formatDateTime } from '../../lib/api.ts';
+import { formatTime12hLabel } from '../../lib/dateTime.ts';
 
 interface AmcReceiptModalProps {
   contract: AmcContract;
@@ -248,7 +249,12 @@ export const AmcReceiptModal: React.FC<AmcReceiptModalProps> = ({
                         : 'bg-slate-50 border-slate-200 text-slate-700'
                     }`}
                   >
-                    <span className="font-medium tabular-nums">{formatDate(visit.visitDate)}</span>
+                    <div>
+                      <div className="font-medium tabular-nums">{formatDate(visit.visitDate)}</div>
+                      <div className="text-[10px] font-mono opacity-80">
+                        {formatTime12hLabel(visit.visitTime, contract.defaultServiceTime || '10:00 AM')} IST
+                      </div>
+                    </div>
                     {visit.status === 'Completed' ? (
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                     ) : (
@@ -271,6 +277,10 @@ export const AmcReceiptModal: React.FC<AmcReceiptModalProps> = ({
                 This is a system-generated AMC Certificate & Payment Receipt. Please quote{' '}
                 <strong className="font-mono text-slate-700">{contract.amcCode}</strong> for all
                 service calls or renewal requests.
+              </p>
+              <p className="font-mono text-[10px] text-slate-400 pt-1">
+                Created: {formatDateTime(contract.createdAt)} · Last Updated:{' '}
+                {formatDateTime(contract.updatedAt || contract.createdAt)}
               </p>
             </div>
           </div>

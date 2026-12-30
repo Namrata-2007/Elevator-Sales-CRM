@@ -107,6 +107,15 @@ export type BuildingType =
   | 'Industrial'
   | 'Other';
 
+export interface LeadActivityEntry {
+  action: string;
+  details?: string | null;
+  timestamp: string;
+  userId?: number | null;
+  userName?: string | null;
+  userRole?: string | null;
+}
+
 export interface Lead {
   id: number;
   leadNumber: string;
@@ -126,6 +135,9 @@ export interface Lead {
   status: LeadStatus;
   nextFollowUpDate?: string | null;
   notes?: string | null;
+  createdById?: number | null;
+  createdByName?: string | null;
+  activityLog?: LeadActivityEntry[];
   createdAt: string;
   updatedAt: string;
   assignedUser?: {
@@ -164,6 +176,7 @@ export interface SiteVisit {
   nextFollowUpDate?: string | null;
   status: VisitStatus;
   createdAt: string;
+  updatedAt?: string;
   assignedUser?: {
     id: number;
     name: string;
@@ -238,6 +251,7 @@ export interface Enquiry {
   technicalReviewNotes?: string | null;
   status: EnquiryStatus;
   createdAt: string;
+  updatedAt?: string;
   quotations?: Quotation[];
   assignedEngineer?: {
     id: number;
@@ -266,6 +280,7 @@ export interface QuotationRevision {
   changeNotes?: string | null;
   createdBy?: string | null;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface Quotation {
@@ -296,6 +311,7 @@ export interface Quotation {
   termsAndConditions?: string | null;
   notes?: string | null;
   createdAt: string;
+  updatedAt?: string;
   assignedUser?: {
     id: number;
     name: string;
@@ -333,6 +349,7 @@ export interface FollowUp {
   completedAt?: string | null;
   completedNotes?: string | null;
   createdAt: string;
+  updatedAt?: string;
   assignedUser?: {
     id: number;
     name: string;
@@ -349,7 +366,9 @@ export interface CallLog {
   callDuration?: string | null;
   discussionNotes?: string | null;
   nextCallbackDate?: string | null;
+  nextCallbackTime?: string | null;
   createdAt: string;
+  updatedAt?: string;
   caller?: {
     id: number;
     name: string;
@@ -764,9 +783,12 @@ export interface AmcElevatorDetails {
 
 export interface AmcServiceVisit {
   visitDate: string;
+  visitTime?: string | null;
   status: AmcServiceVisitStatus;
   technicianName?: string | null;
   remarks?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface AmcContract {
@@ -785,6 +807,7 @@ export interface AmcContract {
   startDate: string;
   endDate: string;
   serviceFrequency: AmcServiceFrequency;
+  defaultServiceTime?: string | null;
   annualValue: number;
   gstAmount: number;
   totalAmount: number;

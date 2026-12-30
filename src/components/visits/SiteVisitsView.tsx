@@ -18,9 +18,11 @@ import {
   CheckCircle2,
   AlertCircle,
 } from 'lucide-react';
-import { api, formatDate } from '../../lib/api.ts';
+import { api, formatDate, formatDateTime } from '../../lib/api.ts';
+import { formatTime12hLabel, getIstTodayIso } from '../../lib/dateTime.ts';
 import { SiteVisit, Lead, User, VisitStatus } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
+import { IstTimePicker } from '../common/IstTimePicker.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 
@@ -73,7 +75,7 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
     siteAddress: '',
     contactPerson: '',
     contactPhone: '',
-    visitDate: new Date().toISOString().split('T')[0],
+    visitDate: getIstTodayIso(),
     visitTime: '11:00 AM',
     assignedUserId: '',
     visitPurpose: 'Shaft Measurement & Hoistway Inspection',
@@ -134,7 +136,7 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
       siteAddress: targetLead ? targetLead.projectLocation : '',
       contactPerson: targetLead ? targetLead.contactPerson || targetLead.customerName : '',
       contactPhone: targetLead ? targetLead.mobileNumber : '',
-      visitDate: new Date().toISOString().split('T')[0],
+      visitDate: getIstTodayIso(),
       visitTime: '11:00 AM',
       assignedUserId: targetLead?.assignedUserId ? String(targetLead.assignedUserId) : user?.id ? String(user.id) : '',
       visitPurpose: 'Shaft Measurement & Hoistway Inspection',
@@ -225,7 +227,7 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
       discussionNotes: visit.discussionNotes || 'Verified shaft clear dimensions, pit depth, and overhead clearance.',
       visitOutcome: visit.visitOutcome || 'Hoistway ready for installation. Drawings verified.',
       nextAction: visit.nextAction || 'Send quotation proposal to customer.',
-      nextFollowUpDate: new Date(Date.now() + 3 * 86400000).toISOString().split('T')[0],
+      nextFollowUpDate: getIstTodayIso(new Date(Date.now() + 3 * 86400000)),
     });
   };
 
@@ -267,7 +269,7 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
     }
   };
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getIstTodayIso();
 
   return (
     <div className="space-y-5">
@@ -425,7 +427,7 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
                         </div>
                         <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
                           <Clock className="w-3 h-3 text-slate-400" />
-                          <span>{v.visitTime || '10:00 AM'}</span>
+                          <span>{formatTime12hLabel(v.visitTime, '10:00 AM')} IST</span>
                         </div>
                       </td>
                       <td className="py-3.5 px-4">
@@ -549,7 +551,9 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
                       <Calendar className="w-3.5 h-3.5 text-slate-400" />
                       {formatDate(visit.visitDate)}
                     </span>
-                    <span className="font-semibold text-slate-900">{visit.visitTime || '10:00 AM'}</span>
+                    <span className="font-semibold text-slate-900">
+                      {formatTime12hLabel(visit.visitTime, '10:00 AM')} IST
+                    </span>
                   </div>
                   {visit.contactPerson && (
                     <div className="text-[11px] text-slate-600">
@@ -568,7 +572,12 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
                   </div>
                 )}
 
-                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+                <div className="pt-2 border-t border-slate-100 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+                    <span>Created: {formatDateTime(visit.createdAt)}</span>
+                    {visit.updatedAt && <span>Updated: {formatDateTime(visit.updatedAt)}</span>}
+                  </div>
+                  <div className="flex items-center justify-between">
                   <span className="text-slate-500 font-medium">
                     {visit.assignedUser?.name || 'Executive'}
                   </span>
@@ -580,6 +589,7 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
                       Mark Completed
                     </button>
                   )}
+                  </div>
                 </div>
               </div>
             );
@@ -670,13 +680,14 @@ export const SiteVisitsView: React.FC<SiteVisitsViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Visit Time</label>
-                  <input
-                    type="text"
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Visit Time (HH:MM AM/PM IST)
+                  </label>
+                  <IstTimePicker
                     value={formData.visitTime}
-                    onChange={(e) => setFormData({ ...formData, visitTime: e.target.value })}
-                    placeholder="e.g. 11:30 AM"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                    onChange={(val) => setFormData({ ...formData, visitTime: val })}
+                    defaultValue="11:00 AM"
+                    ariaLabel="Site visit time in IST"
                   />
                 </div>
 

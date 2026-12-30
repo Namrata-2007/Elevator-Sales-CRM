@@ -30,6 +30,7 @@ import {
 import { useAuth } from '../../context/AuthContext.tsx';
 import { UserRole, FollowUp, isOwnerRole, isClientRole, getRoleDisplayLabel } from '../../types/crm.ts';
 import { StatusBadge } from '../common/StatusBadge.tsx';
+import { LiveIstClock } from '../common/LiveIstClock.tsx';
 import { api } from '../../lib/api.ts';
 
 interface AppLayoutProps {
@@ -562,7 +563,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="hidden sm:flex items-center gap-2 text-slate-400 bg-slate-100 rounded-xl px-3 py-2 border border-slate-200 w-64 md:w-80 focus-within:bg-white focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/15 transition-all">
+            <div className="hidden sm:flex items-center gap-2 text-slate-400 bg-slate-100 rounded-xl px-3 py-2 border border-slate-200 w-48 md:w-64 xl:w-80 focus-within:bg-white focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/15 transition-all">
               <Search className="w-4 h-4 text-slate-400 shrink-0" />
               <input
                 type="text"
@@ -577,9 +578,12 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            {/* Real-time India Standard Time (Asia/Kolkata) Clock */}
+            <LiveIstClock className="hidden md:inline-flex" />
+
             {/* Clean Unboxed Access Level Metadata */}
-            <div className="hidden md:flex items-center gap-1.5 text-xs text-slate-500 pr-1">
+            <div className="hidden xl:flex items-center gap-1.5 text-xs text-slate-500 pr-1">
               <span>Role:</span>
               <span className="font-semibold text-slate-800">{getRoleDisplayName(userRole)}</span>
             </div>

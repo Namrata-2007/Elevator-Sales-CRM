@@ -31,10 +31,12 @@ import {
   Quotation,
   User,
 } from '../../types/crm.ts';
-import { api, formatCurrency, formatDate } from '../../lib/api.ts';
+import { api, formatCurrency, formatDate, formatDateTime } from '../../lib/api.ts';
+import { formatTime12hLabel, getIstTodayIso } from '../../lib/dateTime.ts';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
 import { ConfirmModal } from '../common/ConfirmModal.tsx';
+import { IstTimePicker } from '../common/IstTimePicker.tsx';
 import { AmcReceiptModal } from './AmcReceiptModal.tsx';
 
 interface AmcViewProps {
@@ -75,7 +77,7 @@ const VISIT_STATUS_STYLES: Record<AmcServiceVisitStatus, string> = {
 };
 
 function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+  return getIstTodayIso();
 }
 
 function addOneYearMinusOneDay(startIso: string): string {
@@ -86,18 +88,17 @@ function addOneYearMinusOneDay(startIso: string): string {
   return start.toISOString().slice(0, 10);
 }
 
-function getNextServiceDue(contract: AmcContract): string | null {
+function getNextServiceDue(contract: AmcContract): AmcServiceVisit | null {
   const today = todayIso();
   const upcoming = contract.scheduledServices
     .filter((v) => v.status === 'Scheduled')
     .sort((a, b) => a.visitDate.localeCompare(b.visitDate));
-  const future = upcoming.find((v) => v.visitDate >= today);
-  return future?.visitDate || upcoming[0]?.visitDate || null;
+  return upcoming.find((v) => v.visitDate >= today) || upcoming[0] || null;
 }
 
 function getDaysRemaining(endDate: string): number {
-  const now = new Date();
-  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const [ty, tm, td] = todayIso().split('-').map(Number);
+  const todayUtc = Date.UTC(ty, (tm || 1) - 1, td || 1);
   const [y, m, d] = endDate.split('-').map(Number);
   const endUtc = Date.UTC(y, (m || 1) - 1, d || 1);
   return Math.floor((endUtc - todayUtc) / (1000 * 60 * 60 * 24));
@@ -122,6 +123,7 @@ const emptyForm = () => {
     startDate: start,
     endDate: addOneYearMinusOneDay(start),
     serviceFrequency: 'Monthly' as AmcServiceFrequency,
+    defaultServiceTime: '10:00 AM',
     annualValue: '48000',
     gstRate: '18',
     paymentStatus: 'Pending' as AmcPaymentStatus,
@@ -165,11 +167,13 @@ export const AmcView: React.FC<AmcViewProps> = ({
   const [visitIndex, setVisitIndex] = useState<number | null>(null);
   const [visitForm, setVisitForm] = useState<{
     visitDate: string;
+    visitTime: string;
     status: AmcServiceVisitStatus;
     technicianName: string;
     remarks: string;
   }>({
     visitDate: todayIso(),
+    visitTime: '10:00 AM',
     status: 'Completed',
     technicianName: '',
     remarks: '',
@@ -257,6 +261,7 @@ export const AmcView: React.FC<AmcViewProps> = ({
       startDate: start,
       endDate: addOneYearMinusOneDay(start),
       serviceFrequency: 'Monthly',
+      defaultServiceTime: '10:00 AM',
       annualValue: String(suggestedAnnual),
       gstRate: '18',
       paymentStatus: 'Pending',
@@ -368,6 +373,7 @@ export const AmcView: React.FC<AmcViewProps> = ({
       startDate: contract.startDate,
       endDate: contract.endDate,
       serviceFrequency: contract.serviceFrequency,
+      defaultServiceTime: formatTime12hLabel(contract.defaultServiceTime, '10:00 AM'),
       annualValue: String(contract.annualValue),
       gstRate: String(inferredRate),
       paymentStatus: contract.paymentStatus,
@@ -434,6 +440,7 @@ export const AmcView: React.FC<AmcViewProps> = ({
         startDate: form.startDate,
         endDate: form.endDate,
         serviceFrequency: form.serviceFrequency,
+        defaultServiceTime: formatTime12hLabel(form.defaultServiceTime, '10:00 AM'),
         annualValue: Number(form.annualValue) || 0,
         gstRate: Number(form.gstRate) || 18,
         paymentStatus: form.paymentStatus,
@@ -472,6 +479,10 @@ export const AmcView: React.FC<AmcViewProps> = ({
       const existingVisit = contract.scheduledServices[idx];
       setVisitForm({
         visitDate: existingVisit.visitDate,
+        visitTime: formatTime12hLabel(
+          existingVisit.visitTime,
+          contract.defaultServiceTime || '10:00 AM'
+        ),
         status: existingVisit.status === 'Scheduled' ? 'Completed' : existingVisit.status,
         technicianName:
           existingVisit.technicianName ||
@@ -487,6 +498,10 @@ export const AmcView: React.FC<AmcViewProps> = ({
         setVisitIndex(nextIdx);
         setVisitForm({
           visitDate: nextVisit.visitDate,
+          visitTime: formatTime12hLabel(
+            nextVisit.visitTime,
+            contract.defaultServiceTime || '10:00 AM'
+          ),
           status: 'Completed',
           technicianName:
             nextVisit.technicianName || contract.assignedEngineer?.name || user?.name || '',
@@ -495,6 +510,7 @@ export const AmcView: React.FC<AmcViewProps> = ({
       } else {
         setVisitForm({
           visitDate: todayIso(),
+          visitTime: formatTime12hLabel(contract.defaultServiceTime, '10:00 AM'),
           status: 'Completed',
           technicianName: contract.assignedEngineer?.name || user?.name || '',
           remarks: '',
@@ -509,11 +525,16 @@ export const AmcView: React.FC<AmcViewProps> = ({
     setSavingVisit(true);
     try {
       const updatedVisits: AmcServiceVisit[] = [...visitModalContract.scheduledServices];
+      const existing = visitIndex !== null ? updatedVisits[visitIndex] : null;
+      const nowIso = new Date().toISOString();
       const newEntry: AmcServiceVisit = {
         visitDate: visitForm.visitDate,
+        visitTime: formatTime12hLabel(visitForm.visitTime, '10:00 AM'),
         status: visitForm.status,
         technicianName: visitForm.technicianName.trim() || null,
         remarks: visitForm.remarks.trim() || null,
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
       };
       if (visitIndex !== null && updatedVisits[visitIndex]) {
         updatedVisits[visitIndex] = newEntry;
@@ -822,10 +843,15 @@ export const AmcView: React.FC<AmcViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         {nextDue ? (
-                          <span className="inline-flex items-center gap-1 text-slate-700 font-medium">
-                            <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                            {formatDate(nextDue)}
-                          </span>
+                          <div>
+                            <span className="inline-flex items-center gap-1 text-slate-700 font-medium">
+                              <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                              {formatDate(nextDue.visitDate)}
+                            </span>
+                            <div className="text-[11px] text-slate-500 font-mono pl-4.5">
+                              {formatTime12hLabel(nextDue.visitTime, c.defaultServiceTime || '10:00 AM')} IST
+                            </div>
+                          </div>
                         ) : (
                           <span className="text-slate-400">All completed</span>
                         )}
@@ -1143,6 +1169,16 @@ export const AmcView: React.FC<AmcViewProps> = ({
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
+                    Preferred Service Time (IST)
+                  </label>
+                  <IstTimePicker
+                    value={form.defaultServiceTime}
+                    onChange={(nextTime) => setForm({ ...form, defaultServiceTime: nextTime })}
+                    ariaLabel="Preferred AMC service time in IST"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
                     Annual Value (₹)
                   </label>
                   <input
@@ -1332,6 +1368,24 @@ export const AmcView: React.FC<AmcViewProps> = ({
                       {formatCurrency(detailsContract.totalAmount)} ({detailsContract.paymentStatus})
                     </span>
                   </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Default Visit Time</span>
+                    <span className="font-semibold text-slate-800 font-mono">
+                      {formatTime12hLabel(detailsContract.defaultServiceTime, '10:00 AM')} IST
+                    </span>
+                  </div>
+                  <div className="flex justify-between pt-1 border-t border-slate-200/70">
+                    <span className="text-slate-500">Created</span>
+                    <span className="font-mono text-[11px] text-slate-700">
+                      {formatDateTime(detailsContract.createdAt)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Last Updated</span>
+                    <span className="font-mono text-[11px] text-slate-700">
+                      {formatDateTime(detailsContract.updatedAt || detailsContract.createdAt)}
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -1364,13 +1418,28 @@ export const AmcView: React.FC<AmcViewProps> = ({
                           #{idx + 1}
                         </span>
                         <div>
-                          <div className="font-semibold text-slate-800">
-                            {formatDate(visit.visitDate)}
+                          <div className="font-semibold text-slate-800 flex items-center gap-2 flex-wrap">
+                            <span>{formatDate(visit.visitDate)}</span>
+                            <span className="text-[11px] font-mono text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
+                              {formatTime12hLabel(
+                                visit.visitTime,
+                                detailsContract.defaultServiceTime || '10:00 AM'
+                              )}{' '}
+                              IST
+                            </span>
                           </div>
                           <div className="text-[11px] text-slate-500">
                             {visit.technicianName || 'Unassigned technician'}
                             {visit.remarks ? ` · ${visit.remarks}` : ''}
                           </div>
+                          {(visit.createdAt || visit.updatedAt) && (
+                            <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                              {visit.createdAt ? `Logged: ${formatDateTime(visit.createdAt)}` : ''}
+                              {visit.updatedAt && visit.updatedAt !== visit.createdAt
+                                ? `${visit.createdAt ? ' · ' : ''}Updated: ${formatDateTime(visit.updatedAt)}`
+                                : ''}
+                            </div>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
@@ -1396,7 +1465,13 @@ export const AmcView: React.FC<AmcViewProps> = ({
 
               {detailsContract.notes && (
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-slate-600">
-                  <strong className="text-slate-800">Notes:</strong> {detailsContract.notes}
+                  <div className="flex items-center justify-between gap-2 mb-0.5">
+                    <strong className="text-slate-800">Notes</strong>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      Updated {formatDateTime(detailsContract.updatedAt || detailsContract.createdAt)}
+                    </span>
+                  </div>
+                  <div className="whitespace-pre-wrap">{detailsContract.notes}</div>
                 </div>
               )}
 
@@ -1446,7 +1521,7 @@ export const AmcView: React.FC<AmcViewProps> = ({
             </div>
 
             <form onSubmit={handleSaveVisit} className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Visit Date</label>
                   <input
@@ -1474,6 +1549,17 @@ export const AmcView: React.FC<AmcViewProps> = ({
                     <option value="Missed">Missed</option>
                   </select>
                 </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Appointment Time (IST)
+                </label>
+                <IstTimePicker
+                  value={visitForm.visitTime}
+                  onChange={(nextTime) => setVisitForm({ ...visitForm, visitTime: nextTime })}
+                  ariaLabel="AMC maintenance appointment time in IST"
+                />
               </div>
 
               <div>

@@ -16,7 +16,7 @@ import {
   Activity,
   Layers,
 } from 'lucide-react';
-import { api, formatDate } from '../../lib/api.ts';
+import { api, formatDateTime } from '../../lib/api.ts';
 import { AuditLog } from '../../types/crm.ts';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
@@ -222,11 +222,8 @@ export const AuditView: React.FC = () => {
               ) : (
                 filteredLogs.map((l) => (
                   <tr key={l.id} className="hover:bg-slate-50/70 transition-colors">
-                    <td className="py-3 px-4 whitespace-nowrap text-slate-500 font-sans">
-                      {formatDate(l.createdAt)}{' '}
-                      <span className="text-slate-400 font-mono text-[10px]">
-                        {l.createdAt ? new Date(l.createdAt).toLocaleTimeString() : ''}
-                      </span>
+                    <td className="py-3 px-4 whitespace-nowrap text-slate-600 font-mono text-[11px]">
+                      {formatDateTime(l.createdAt)}
                     </td>
                     <td className="py-3 px-4 font-sans whitespace-nowrap">
                       <div className="font-semibold text-slate-900">{l.userName || 'System'}</div>
